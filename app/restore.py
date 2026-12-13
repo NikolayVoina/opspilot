@@ -23,11 +23,14 @@ async def restore(store: IncidentStore, archive: Archive, limit: int) -> tuple[i
         items, cursor = await asyncio.to_thread(archive.newest, page, cursor)
         for item in items:
             # The index that sorts by time does not carry the report itself.
-            report = await asyncio.to_thread(archive.load, item["incident_id"])
-            if report is None:
+            found = await asyncio.to_thread(archive.read, item["incident_id"])
+            if found is None:
                 continue
+            report, client = found
             created_at = datetime.fromisoformat(item["created_at"])
-            if await store.restore(item["incident_id"], created_at, item["description"], report):
+            if await store.restore(
+                item["incident_id"], created_at, item["description"], report, client=client
+            ):
                 restored += 1
             else:
                 present += 1

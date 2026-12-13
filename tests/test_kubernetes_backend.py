@@ -13,9 +13,10 @@ from mcp_server.kubernetes_backend import KubernetesBackend
 T0 = datetime(2026, 12, 12, tzinfo=UTC)
 
 
-def status(waiting=None, restarts=0, last=None, ready=False):
+def status(waiting=None, restarts=0, last=None, ready=False, name="app"):
     state = NS(waiting=NS(reason=waiting) if waiting else None, terminated=None)
     return NS(
+        name=name,
         state=state,
         restart_count=restarts,
         ready=ready,
@@ -57,9 +58,11 @@ class FakeCore:
         ]
         return NS(items=events)
 
-    def read_namespaced_pod_log(self, name, namespace, tail_lines, previous):
+    def read_namespaced_pod_log(self, name, namespace, tail_lines, previous, container=None):
         if name.startswith("checkout"):
             raise ApiException(status=400)
+        if container:
+            return self.logs.get((name, container, previous), "")
         return self.logs.get((name, previous), "")
 
 
@@ -67,7 +70,14 @@ class FakeMetrics:
     def get_namespaced_custom_object(self, group, version, namespace, plural, name):
         if name.startswith("checkout"):
             raise ApiException(status=404)
-        return {"containers": [{"usage": {"memory": "41984Ki", "cpu": "12345678n"}}]}
+        if "mesh" in name:
+            return {
+                "containers": [
+                    {"name": "istio-proxy", "usage": {"memory": "1024Ki", "cpu": "1000000n"}},
+                    {"name": "payments", "usage": {"memory": "40960Ki", "cpu": "11000000n"}},
+                ]
+            }
+        return {"containers": [{"name": "app", "usage": {"memory": "41984Ki", "cpu": "12345678n"}}]}
 
 
 @pytest.fixture
@@ -114,6 +124,85 @@ def test_metrics(backend):
         "memory_limit_mib": [64]
     }
     assert backend.metrics("checkout-web", "memory_mib")["metrics"] == {"memory_mib": []}
+
+
+def test_a_prefix_that_matches_two_pods_is_not_a_choice(backend):
+    backend.core.pods.append(pod("payments-api-aaaa", statuses=[status(ready=True)]))
+    found = backend.pod_status("payments-api")
+    assert "error" in found
+    assert found["known_pods"] == ["payments-api-7c9d", "payments-api-aaaa"]
+    assert backend.pod_status("payments-api-7c9d")["pod"] == "payments-api-7c9d"
+
+
+def test_a_sidecar_is_not_reported_as_the_application(backend):
+    sidecar = NS(name="istio-proxy", resources=NS(limits={"memory": "16Mi"}))
+    app = NS(name="payments", resources=NS(limits={"memory": "512Mi"}))
+    backend.core.pods.append(
+        NS(
+            metadata=NS(name="payments-api-mesh"),
+            status=NS(
+                phase="Running",
+                container_statuses=[
+                    status(ready=True, name="istio-proxy"),
+                    status("OOMKilled", 4, (137, "OOMKilled"), name="payments"),
+                ],
+            ),
+            spec=NS(containers=[sidecar, app]),
+        )
+    )
+    backend.core.logs[("payments-api-mesh", "payments", True)] = "FATAL out of memory\n"
+    found = backend.pod_status("payments-api-mesh")
+    names = [c["name"] for c in found["status"]["containers"]]
+    assert names == ["istio-proxy", "payments"]
+    assert "state" not in found["status"]
+    assert found["status"]["containers"][1]["last_reason"] == "OOMKilled"
+    logs = backend.pod_logs("payments-api-mesh", 5)["logs"]
+    assert logs["payments"] == ["FATAL out of memory"]
+    assert "istio-proxy" in logs
+    limit = backend.metrics("payments-api-mesh", "memory_limit_mib")
+    assert limit["metrics"]["memory_limit_mib"] == [528]
+    assert limit["containers"]["payments"] == [512]
+    assert limit["containers"]["istio-proxy"] == [16]
+    usage = backend.metrics("payments-api-mesh", "memory_mib")
+    assert usage["metrics"]["memory_mib"] == [41]
+    assert usage["containers"]["istio-proxy"] == [1]
+    assert usage["containers"]["payments"] == [40]
+
+
+def test_mcp_egress_is_not_open_to_the_internet():
+    from pathlib import Path
+
+    text = Path("deploy/helm/opspilot/templates/network.yaml").read_text(encoding="utf-8")
+    mcp = next(part for part in text.split("---") if "\n  name: mcp\n" in part)
+    rules = "\n".join(line for line in mcp.splitlines() if not line.strip().startswith("#"))
+    assert "opspilot.kubeApi" not in rules
+    assert "0.0.0.0/0" not in rules
+    assert "10.0.0.0/8" in rules and "443" in rules and "6443" in rules
+
+
+def test_fixtures_do_not_pick_one_of_two_prefix_matches(tmp_path):
+    import json
+
+    from mcp_server.backend import FixtureBackend
+
+    pods = {
+        "payments-api-aaa": {
+            "status": {"state": "Running"},
+            "logs": ["a"],
+            "metrics": {"memory_mib": [1]},
+        },
+        "payments-api-bbb": {
+            "status": {"state": "Pending"},
+            "logs": ["b"],
+            "metrics": {"memory_mib": [2]},
+        },
+    }
+    path = tmp_path / "cluster.json"
+    path.write_text(json.dumps(pods), encoding="utf-8")
+    backend = FixtureBackend(path)
+    found = backend.pod_status("payments-api")
+    assert found["known_pods"] == ["payments-api-aaa", "payments-api-bbb"]
+    assert backend.pod_status("payments-api-bbb")["status"]["state"] == "Pending"
 
 
 needs_cluster = pytest.mark.skipif(

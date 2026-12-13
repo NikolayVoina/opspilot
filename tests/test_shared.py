@@ -148,14 +148,21 @@ class FakeGraph:
 class FakeStore:
     def __init__(self):
         self.saved = {}
+        self.owners = {}
 
-    async def save(self, incident_id, description, report):
+    async def save(self, incident_id, description, report, client=""):
         self.saved[incident_id] = report
+        self.owners[incident_id] = client
 
-    async def load(self, incident_id):
-        return self.saved.get(incident_id)
+    async def load(self, incident_id, client=None):
+        report = self.saved.get(incident_id)
+        if report is None:
+            return None
+        if client is not None and self.owners.get(incident_id, "") != client:
+            return None
+        return report
 
-    async def newest(self, limit, before=None):
+    async def newest(self, limit, before=None, client=None):
         from_cursor(before) if before else None
         return [], None
 

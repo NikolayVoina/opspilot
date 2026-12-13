@@ -16,7 +16,7 @@ from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
-from prometheus_client import REGISTRY, Counter, Histogram, generate_latest
+from prometheus_client import REGISTRY, Counter, Gauge, Histogram, generate_latest
 from prometheus_client.exposition import CONTENT_TYPE_LATEST
 from prometheus_client.openmetrics import exposition as openmetrics
 from starlette.middleware.base import RequestResponseEndpoint
@@ -46,6 +46,11 @@ A2A_TASKS = Counter(
     "opspilot_a2a_tasks_total", "Tasks other agents gave us over A2A, by how they ended", ["state"]
 )
 FEEDBACK = Counter("opspilot_feedback_total", "What people said about a report", ["helpful"])
+# How long the oldest finished incident has waited to be copied to DynamoDB. Zero when none wait.
+UNARCHIVED_AGE = Gauge(
+    "opspilot_unarchived_age_seconds",
+    "Age of the oldest incident that is not yet in the archive",
+)
 
 
 def trace_id() -> str | None:

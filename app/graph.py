@@ -213,8 +213,8 @@ def build_graph(
         try:
             verdict = await judge_message(chat, state["description"])
         except ValidationError:
-            # Every tool is read-only, so an outage report matters more than a missed attack.
-            verdict = GuardVerdict(reason="the guard reply was not valid", verdict="allow")
+            # A reply that is not a verdict is not permission. The investigation stops here.
+            verdict = GuardVerdict(reason="the guard reply was not valid", verdict="block")
         audit.add(f"{verdict.verdict}ed", reason=verdict.reason)
         if verdict.verdict == "allow":
             return {"steps": audit.steps}

@@ -134,9 +134,15 @@ install() {  # install EXTRA_HELM_ARGUMENTS...
   helm upgrade --install "$RELEASE" "$CHART" --namespace "$NAMESPACE" --create-namespace \
     --set "image=$IMAGE" --wait=hookOnly --timeout "${WAIT_SECONDS}s" --history-max 10 "$@"
 }
-install --no-hooks "$@" || go_back "Helm could not apply the new version."
+# The role External Secrets assumes. Terraform writes it; it is not in the chart, because the
+# api pod can read instance user-data and must not learn this id.
+secrets=()
+if [ -f /etc/opspilot/external-secrets.yaml ]; then
+  secrets=(-f /etc/opspilot/external-secrets.yaml)
+fi
+install --no-hooks "${secrets[@]}" "$@" || go_back "Helm could not apply the new version."
 ready || go_back "the new version did not become ready in $WAIT_SECONDS seconds."
-install "$@" || go_back "a job of the chart failed."
+install "${secrets[@]}" "$@" || go_back "a job of the chart failed."
 { old_pods_gone && smoke; } || go_back "the smoke test did not pass."
 
 echo "DEPLOY OK: $IMAGE is running and answers."

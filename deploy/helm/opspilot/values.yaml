@@ -20,6 +20,10 @@ awsSecret: opspilot/app
 # Off only in CI, where there is no AWS and the test makes the Kubernetes secret itself.
 externalSecrets:
   enabled: true
+  # On the server, deploy.sh passes /etc/opspilot/external-secrets.yaml, written by Terraform.
+  # Empty leaves the SecretStore on the instance role, which cannot read opspilot/app.
+  roleArn: ""
+  externalId: ""
 # Admission check of image signatures (templates/signatures.yaml). Needs the Sigstore
 # policy-controller in the cluster, so the deploy turns it on, not the default.
 signatures:

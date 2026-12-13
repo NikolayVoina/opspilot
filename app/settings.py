@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     incident_db: str = "data/incidents.db"
     checkpoint_db: str = "data/checkpoints.db"
     incident_table: str | None = None
+    # Jobs, share claims and rate limits. LiteLLM's reply cache is a different Redis.
     redis_url: str | None = None
 
     # --- One investigation for many equal complaints ---

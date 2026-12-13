@@ -92,7 +92,7 @@ spec:
             - { name: MCP_URL, value: "http://mcp:8001/mcp" }
             - name: REDIS_PASSWORD
               {{- include "opspilot.internalKey" "redis" | nindent 14 }}
-            - { name: REDIS_URL, value: "redis://:$(REDIS_PASSWORD)@redis:6379" }
+            - { name: REDIS_URL, value: "redis://:$(REDIS_PASSWORD)@redis-state:6379" }
             {{- if .Values.observability.enabled }}
             - { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://tempo:4318" }
             - { name: OTEL_SERVICE_NAME, value: opspilot-api }

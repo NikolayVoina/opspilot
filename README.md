@@ -1431,7 +1431,7 @@ flowchart LR
     api --> litellm["LiteLLM"]
     api --> mcp["MCP server"]
     api --> weaviate["Weaviate"]
-    api --> redis["Redis"]
+    api --> jobs["Redis (jobs)"]
     api --> db[("PostgreSQL")]
     api --> tempo["Tempo"]
     api -->|"only pod allowed"| meta["AWS metadata address<br/>(the server's role)"]
@@ -1440,7 +1440,7 @@ flowchart LR
     mcp --> prom["Prometheus"]
     mcp --> k8s["Kubernetes API"]
     litellm --> db
-    litellm --> redis
+    litellm --> cache["Redis (model cache)"]
     litellm --> web
     ingest["ingest job"] --> weaviate
     ingest --> web
@@ -1818,13 +1818,18 @@ deliberate trade-off.
 - **Bedrock has never answered a real call.** The fallback order and the endpoint are checked
   offline, and the IAM policy passes `validate`; the first Bedrock answer, its quotas on a new
   account, and the cooldown during a real outage are still ahead ([rehearsal](docs/rehearsals/provider-outage.md)).
-- **All pods on the server share one AWS role.** The api and LiteLLM may reach the metadata
-  address; on EKS each would get its own role through EKS Pod Identity.
+- **The api and LiteLLM share the server's AWS role.** They may reach the metadata address. That
+  role can read and write the incident archive and, when Bedrock is on, call one model. It cannot
+  read the application secret: External Secrets assumes a separate role for that. On EKS each pod
+  would get its own role.
 - **The cluster is a demo.** On the server the tools read real pods, but only the four demo services.
   The eval gate still uses the made-up cluster, so it does not test reading a real one.
 - **One server, one copy of everything.** If it dies, OpsPilot is down until a new one is created.
   Production would run several nodes and a managed database.
-- **Redis keeps nothing on disk.** If Redis restarts, the caches start empty. No incident is lost.
+- **Redis keeps nothing on disk.** The model-reply cache and the Redis that holds jobs, share
+  claims and rate limits are separate. The cache uses allkeys-lru, so pressure or a restart empties
+  it. The other does not drop a key before its TTL, so an approval survives that. A restart of the
+  jobs Redis itself still drops what it held. No incident is lost.
 - **A new server starts empty** until `python -m app.restore` has run. An incident is lost if
   the server dies in the moment between saving and copying it.
 - **The approval lives in repository settings, not in code.** The deploy and the Terraform apply
