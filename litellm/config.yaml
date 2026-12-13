@@ -62,3 +62,8 @@ general_settings:
   database_url: os.environ/DATABASE_URL
   # Without a database LiteLLM still answers with the keys it already has in memory.
   allow_requests_on_db_unavailable: true
+  # LiteLLM asks every OpenAI-compatible model for its /v1/models list every 5 minutes, to learn its
+  # token limits. On RunPod that call is a job like any other: it starts a GPU worker, and 5 minutes
+  # is also the worker's idle timeout, so the worker never stopped and billed about 12 USD a day with
+  # nobody using the model. The limits are known anyway (MAX_MODEL_LEN in infra/runpod), so it does not ask.
+  disable_model_info_refresh: true
