@@ -1,0 +1,244 @@
+name: chart
+# Installs the Helm chart into a throwaway Kubernetes (kind). It takes about a quarter of an
+# hour, so it runs only when something that reaches the cluster has changed.
+on:
+  pull_request:
+    paths:
+      - deploy/helm/**
+      - Dockerfile
+      - .dockerignore
+      - pyproject.toml
+      - uv.lock
+      - app/**
+      - mcp_server/**
+      - litellm/config.yaml
+      - infra/cluster/main.tf
+      - .github/workflows/chart.yml
+  push:
+    branches: [main]
+    paths:
+      - deploy/helm/**
+      - Dockerfile
+      - .dockerignore
+      - pyproject.toml
+      - uv.lock
+      - app/**
+      - mcp_server/**
+      - litellm/config.yaml
+      - infra/cluster/main.tf
+      - .github/workflows/chart.yml
+permissions:
+  contents: read
+concurrency:
+  group: chart-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # The whole chart on a real Kubernetes, with the namespace as strict as on the server.
+  # Shows that every pod starts under Pod Security `restricted` with a read-only disk, that the
+  # network policy lets through what the programs need, and that it stops what they do not.
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The cluster keeps its disks on the runner's own disk, which arrives about 80% full.
+      # Loki stops taking logs when its disk is over 90% full, so make room first.
+      - name: Free disk space on the runner
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with: { version: v4.3.3 }
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with: { cluster_name: opspilot }
+      - name: Build the image and put it into the cluster
+        run: |
+          docker build -t opspilot:ci .
+          kind load docker-image opspilot:ci --name opspilot
+      - name: Install the PostgreSQL operator, as the server does
+        run: |
+          version=$(sed -n '/variable "cnpg_chart_version"/,/}/s/.*default *= *"\(.*\)"/\1/p' infra/cluster/main.tf)
+          helm upgrade --install cnpg cloudnative-pg --repo https://cloudnative-pg.github.io/charts \
+            --version "$version" --namespace cnpg-system --create-namespace --wait --timeout 10m
+      - name: A strict namespace and made-up keys
+        run: |
+          kubectl create namespace opspilot
+          kubectl label namespace opspilot pod-security.kubernetes.io/enforce=restricted \
+            pod-security.kubernetes.io/enforce-version=latest
+          # No model is called in this job, so none of these has to be real.
+          kubectl create secret generic opspilot --namespace opspilot \
+            --from-literal=LITELLM_MASTER_KEY=sk-ci-master --from-literal=LITELLM_SALT_KEY=sk-ci-salt \
+            --from-literal=ANTHROPIC_API_KEY=not-a-key \
+            --from-literal=LANGFUSE_PUBLIC_KEY=pk-ci --from-literal=LANGFUSE_SECRET_KEY=sk-ci
+      - name: Install the chart and wait until every pod is ready
+        run: |
+          mkdir -p deploy/helm/opspilot/files
+          cp litellm/config.yaml deploy/helm/opspilot/files/litellm.yaml
+          # No --wait: it would also wait for the demo services, which are broken on purpose and
+          # never become ready. Helm still waits for its two jobs (ingest, keys) to finish.
+          helm upgrade --install opspilot deploy/helm/opspilot --namespace opspilot \
+            --set image=opspilot:ci --set externalSecrets.enabled=false --timeout 20m
+          for workload in deployment/api deployment/mcp deployment/litellm deployment/redis \
+              statefulset/weaviate deployment/grafana statefulset/prometheus deployment/tempo \
+              statefulset/loki deployment/alloy; do
+            kubectl rollout status --namespace opspilot "$workload" --timeout=10m
+          done
+          kubectl wait --namespace opspilot --for=condition=Ready pod -l cnpg.io/cluster=db,cnpg.io/podRole=instance --timeout=5m
+      - name: What is running
+        if: always()
+        run: |
+          kubectl get pods,jobs,networkpolicy --namespace opspilot -o wide
+          kubectl get events --namespace opspilot --field-selector type=Warning | tail -40
+          for app in api mcp litellm weaviate redis loki alloy ingest litellm-keys; do
+            echo "::group::$app"; kubectl logs --namespace opspilot -l app=$app --all-containers --tail 40 || true; echo "::endgroup::"
+          done
+      - name: Every container has a read-only disk and is not root
+        run: |
+          kubectl get pods --namespace opspilot -l '!cnpg.io/cluster' -o json | python3 -c '
+          import json, sys
+          bad = [p["metadata"]["name"] + "/" + c["name"]
+                 for p in json.load(sys.stdin)["items"]
+                 for c in p["spec"].get("initContainers", []) + p["spec"]["containers"]
+                 if not c.get("securityContext", {}).get("readOnlyRootFilesystem")
+                 or not p["spec"].get("securityContext", {}).get("runAsNonRoot")]
+          sys.exit(f"writable disk or root: {bad}" if bad else 0)'
+      - name: The namespace refuses a pod that runs as root
+        run: |
+          if kubectl run root --namespace opspilot --image=opspilot:ci -- sleep 60 2> refused.txt; then
+            echo "::error::a pod without the restricted settings was accepted"; exit 1
+          fi
+          grep -q 'violates PodSecurity "restricted' refused.txt
+      - name: The api reads Weaviate with its key and cannot write; Redis asks for the password
+        run: |
+          kubectl exec --namespace opspilot deploy/api -c api -- python -c '
+          import os, urllib.error, urllib.request
+          from redis import Redis
+          from redis.exceptions import AuthenticationError
+          from weaviate.exceptions import InsufficientPermissionsError
+          from app import rag
+
+          db = rag.connect()
+          # Searches read an alias that the ingest job points at its newest collection.
+          alias = db.alias.get(alias_name=rag.ALIAS)
+          assert alias, "the ingest job made no alias"
+          found = db.collections.use(rag.ALIAS).query.fetch_objects(limit=1)
+          assert found.objects, "the read-only key reads nothing through the alias"
+          try:
+              db.collections.create("Probe")
+              raise SystemExit("the read-only key could write")
+          except InsufficientPermissionsError:
+              pass
+          db.close()
+
+          try:
+              urllib.request.urlopen("http://weaviate:8080/v1/schema", timeout=5)
+              raise SystemExit("Weaviate answered without a key")
+          except urllib.error.HTTPError as error:
+              assert error.code == 401, error.code
+
+          assert Redis.from_url(os.environ["REDIS_URL"]).ping()
+          try:
+              Redis(host="redis", socket_timeout=5).ping()
+              raise SystemExit("Redis answered without the password")
+          except AuthenticationError:
+              pass
+          print("ok")'
+      - name: A pod that no policy names reaches nothing
+        run: |
+          kubectl apply --namespace opspilot -f - <<'YAML'
+          apiVersion: v1
+          kind: Pod
+          metadata: { name: stranger }
+          spec:
+            automountServiceAccountToken: false
+            securityContext: { runAsNonRoot: true, runAsUser: 10001, seccompProfile: { type: RuntimeDefault } }
+            containers:
+              - name: stranger
+                image: opspilot:ci
+                command: [sleep, "600"]
+                securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          YAML
+          kubectl wait --namespace opspilot --for=condition=Ready pod/stranger --timeout=120s
+          kubectl exec --namespace opspilot stranger -- python -c '
+          import socket
+          open_doors = []
+          for host, port in [("redis", 6379), ("weaviate", 8080), ("litellm", 4000), ("api", 8000), ("db-rw", 5432), ("1.1.1.1", 443)]:
+              try:
+                  socket.create_connection((host, port), timeout=4).close()
+                  open_doors.append(f"{host}:{port}")
+              except OSError:
+                  pass
+          raise SystemExit(f"reached {open_doors}" if open_doors else 0)'
+
+  # Our own model through KServe, with the small CPU model in place of the GPU one. Shows that
+  # KServe accepts the InferenceService and builds the Deployment, that the model answers, and
+  # that KEDA got its instructions. Scaling under real load is not tested here.
+  kserve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with: { version: v4.3.3 }
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with: { cluster_name: opspilot }
+      - name: Install cert-manager, KEDA and KServe, in the versions the server would get
+        run: |
+          version() { sed -n '/variable "kserve_versions"/,/^}/p' infra/cluster/main.tf | grep -o "$1 *= *\"[^\"]*\"" | cut -d'"' -f2; }
+          helm upgrade --install cert-manager oci://quay.io/jetstack/charts/cert-manager \
+            --version "$(version cert_manager)" --namespace cert-manager --create-namespace \
+            --set crds.enabled=true --wait --timeout 10m
+          helm upgrade --install keda keda --repo https://kedacore.github.io/charts \
+            --version "$(version keda)" --namespace keda --create-namespace --wait --timeout 10m
+          helm upgrade --install kserve-crd oci://ghcr.io/kserve/charts/kserve-crd \
+            --version "$(version kserve)" --namespace kserve --create-namespace --wait --timeout 10m
+          helm upgrade --install kserve oci://ghcr.io/kserve/charts/kserve-resources \
+            --version "$(version kserve)" --namespace kserve --wait --timeout 10m \
+            --set kserve.controller.deploymentMode=Standard \
+            --set kserve.controller.gateway.disableIngressCreation=true \
+            --set kserve.controller.gateway.disableIstioVirtualHost=true
+          kubectl rollout status deployment/kserve-controller-manager --namespace kserve --timeout=5m
+      - name: Create the InferenceService in a strict namespace
+        run: |
+          kubectl create namespace opspilot
+          kubectl label namespace opspilot pod-security.kubernetes.io/enforce=restricted \
+            pod-security.kubernetes.io/enforce-version=latest
+          mkdir -p deploy/helm/opspilot/files
+          cp litellm/config.yaml deploy/helm/opspilot/files/litellm.yaml
+          helm template opspilot deploy/helm/opspilot --namespace opspilot --set image=opspilot:ci \
+            --set selfhosted.cpu_enabled=true --set selfhosted.kserve.enabled=true \
+            --show-only templates/selfhosted.yaml > selfhosted.yaml
+          # KServe checks the InferenceService through a webhook, which can start answering a
+          # little after its pod reports ready.
+          for attempt in $(seq 12); do
+            kubectl apply --namespace opspilot -f selfhosted.yaml && break
+            [ "$attempt" -lt 12 ] || exit 1
+            sleep 10
+          done
+          # The network policy of the whole chart is not installed here, so the pod may download the model.
+          kubectl delete networkpolicy selfhosted --namespace opspilot
+      - name: Wait until the model is ready (it downloads about 1 GB first)
+        run: kubectl wait --namespace opspilot --for=condition=Ready inferenceservice/selfhosted --timeout=20m
+      - name: What KServe made
+        if: always()
+        run: |
+          kubectl get inferenceservice,deployment,service,pods,scaledobject,hpa --namespace opspilot -o wide
+          kubectl describe inferenceservice selfhosted --namespace opspilot | tail -30
+          kubectl describe pods --namespace opspilot -l role=model-server | tail -40
+          kubectl logs --namespace opspilot -l role=model-server --tail 60 || true
+          kubectl logs --namespace opspilot -l role=model-server --tail 60 --previous || true
+          kubectl logs --namespace kserve -l control-plane=kserve-controller-manager --tail 30 || true
+      - name: The model answers through the same service name as without KServe
+        run: |
+          kubectl port-forward --namespace opspilot service/selfhosted 8000:8000 &
+          sleep 3
+          curl -sf --retry 5 --retry-all-errors localhost:8000/v1/chat/completions \
+            -H 'content-type: application/json' \
+            -d '{"model":"selfhosted","max_tokens":8,"messages":[{"role":"user","content":"Say OK."}]}' | tee answer.json
+          grep -q '"choices"' answer.json
+          curl -sf localhost:8000/metrics | grep -q '^llamacpp:requests_deferred'
+      - name: KEDA was told to scale on the queue, between 1 and 2 copies
+        run: |
+          kubectl get scaledobject --namespace opspilot -o yaml | tee scaled.yaml
+          grep -q 'llamacpp:requests_deferred' scaled.yaml
+          grep -q 'threshold: "2"' scaled.yaml
+          grep -q 'maxReplicaCount: 2' scaled.yaml
+          grep -q 'minReplicaCount: 1' scaled.yaml

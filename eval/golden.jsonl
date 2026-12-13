@@ -1,0 +1,105 @@
+{"id": "q01", "question": "My pod keeps restarting right after it starts, what do I look at first?", "source": "pod-crashloopbackoff.md", "must_mention": ["logs", "--previous"], "split": "dev"}
+{"id": "q02", "question": "Container exits with code 127, what does that mean?", "source": "pod-crashloopbackoff.md", "must_mention": ["command"], "split": "dev"}
+{"id": "q03", "question": "A slow-starting app is killed by its liveness probe before it is ready. How do I fix it?", "source": "pod-crashloopbackoff.md", "must_mention": ["startupProbe"], "split": "dev"}
+{"id": "q04", "question": "The kernel keeps killing my Java service for using too much memory", "source": "pod-oomkilled.md", "must_mention": ["MaxRAMPercentage"], "split": "dev"}
+{"id": "q05", "question": "How do I tell a memory leak from a traffic spike?", "source": "pod-oomkilled.md", "must_mention": ["sawtooth"], "split": "dev"}
+{"id": "q06", "question": "How much should I raise the memory limit as a quick fix?", "source": "pod-oomkilled.md", "must_mention": ["25", "50"], "split": "dev"}
+{"id": "q07", "question": "Deployment fails with 'manifest unknown'", "source": "image-pull-backoff.md", "must_mention": ["tag"], "split": "dev"}
+{"id": "q08", "question": "We get toomanyrequests from Docker Hub", "source": "image-pull-backoff.md", "must_mention": ["cache"], "split": "dev"}
+{"id": "q09", "question": "Nodes cannot download containers from ECR, access denied", "source": "image-pull-backoff.md", "must_mention": ["AmazonEC2ContainerRegistryReadOnly"], "split": "dev"}
+{"id": "q10", "question": "New pods are never scheduled and stay waiting", "source": "pod-pending.md", "must_mention": ["FailedScheduling"], "split": "dev"}
+{"id": "q11", "question": "The scheduler says Insufficient cpu", "source": "pod-pending.md", "must_mention": ["requests"], "split": "dev"}
+{"id": "q12", "question": "My PersistentVolumeClaim does not bind, so the pod does not start", "source": "pod-pending.md", "must_mention": ["StorageClass"], "split": "dev"}
+{"id": "q13", "question": "A worker node stopped sending heartbeats", "source": "node-notready.md", "must_mention": ["kubelet"], "split": "dev"}
+{"id": "q14", "question": "How do I safely move workloads off a broken node?", "source": "node-notready.md", "must_mention": ["cordon", "drain"], "split": "dev"}
+{"id": "q15", "question": "Three nodes dropped out of the cluster at once, what now?", "source": "node-notready.md", "must_mention": ["incident"], "split": "dev"}
+{"id": "q16", "question": "Writes fail with no space left on device but df -h shows free space", "source": "disk-full.md", "must_mention": ["inode"], "split": "dev"}
+{"id": "q17", "question": "I deleted a huge log file but the space was not freed", "source": "disk-full.md", "must_mention": ["open"], "split": "dev"}
+{"id": "q18", "question": "Can I remove old WAL files to free up space?", "source": "disk-full.md", "must_mention": ["never"], "split": "dev"}
+{"id": "q19", "question": "What is the difference between 502, 503 and 504 from the ingress?", "source": "high-5xx-rate.md", "must_mention": ["endpoints", "timed out"], "split": "dev"}
+{"id": "q20", "question": "Users are getting lots of server errors, at what point is it a SEV-1?", "source": "high-5xx-rate.md", "must_mention": ["10 percent"], "split": "dev"}
+{"id": "q21", "question": "Ingress returns 503, the service has no ready endpoints", "source": "high-5xx-rate.md", "must_mention": ["readiness"], "split": "dev"}
+{"id": "q22", "question": "FATAL: sorry, too many clients already", "source": "postgres-connections.md", "must_mention": ["pg_stat_activity"], "split": "dev"}
+{"id": "q23", "question": "Should I raise max_connections on the database?", "source": "postgres-connections.md", "must_mention": ["PgBouncer"], "split": "dev"}
+{"id": "q24", "question": "Lots of sessions are idle in transaction, how do I clear them?", "source": "postgres-connections.md", "must_mention": ["pg_terminate_backend"], "split": "dev"}
+{"id": "q25", "question": "Browsers say our HTTPS certificate is out of date", "source": "tls-certificate-expiry.md", "must_mention": ["renew"], "split": "dev"}
+{"id": "q26", "question": "cert-manager challenge is stuck in pending", "source": "tls-certificate-expiry.md", "must_mention": ["DNS"], "split": "dev"}
+{"id": "q27", "question": "Errors began ten minutes after a deploy, how do I go back to the previous version with Helm?", "source": "rollback-release.md", "must_mention": ["helm rollback"], "split": "dev"}
+{"id": "q28", "question": "Argo CD keeps reapplying the bad version after I undo it", "source": "rollback-release.md", "must_mention": ["sync"], "split": "dev"}
+{"id": "q29", "question": "How do I rotate the Kafka broker encryption keys?", "source": null, "must_mention": ["no runbook"], "split": "dev"}
+{"id": "q30", "question": "What is the on-call rotation for next week?", "source": null, "must_mention": ["no runbook"], "split": "dev"}
+{"id": "q031", "question": "Pod restarts over and over, exit code 1", "source": "pod-crashloopbackoff.md", "must_mention": ["application"], "split": "dev"}
+{"id": "q032", "question": "What does exit code 137 mean for my container?", "source": "pod-crashloopbackoff.md", "must_mention": ["SIGKILL"], "split": "holdout"}
+{"id": "q033", "question": "CrashLoopBackOff started right after we shipped a new version", "source": "pod-crashloopbackoff.md", "must_mention": ["roll back"], "split": "dev"}
+{"id": "q034", "question": "Container crashes on start, maybe a missing config value?", "source": "pod-crashloopbackoff.md", "must_mention": ["Secret"], "split": "holdout"}
+{"id": "q035", "question": "kubectl logs --previous is empty and there are no probe failures, who do I talk to?", "source": "pod-crashloopbackoff.md", "must_mention": ["service owner"], "split": "dev"}
+{"id": "q036", "question": "Why does the restart delay keep growing for my crashing pod?", "source": "pod-crashloopbackoff.md", "must_mention": ["kubelet"], "split": "holdout"}
+{"id": "q037", "question": "How do I see why the last container instance died?", "source": "pod-crashloopbackoff.md", "must_mention": ["describe pod"], "split": "dev"}
+{"id": "q038", "question": "Pod status says OOMKilled, what happened?", "source": "pod-oomkilled.md", "must_mention": ["memory limit"], "split": "holdout"}
+{"id": "q039", "question": "How do I check the memory use of each container in a pod?", "source": "pod-oomkilled.md", "must_mention": ["kubectl top"], "split": "dev"}
+{"id": "q040", "question": "Will restarting the pod fix our memory leak?", "source": "pod-oomkilled.md", "must_mention": ["time"], "split": "holdout"}
+{"id": "q041", "question": "What should I hand to the service owner about the OOM kills?", "source": "pod-oomkilled.md", "must_mention": ["heap dump"], "split": "dev"}
+{"id": "q042", "question": "Memory jumped suddenly right before the container was killed", "source": "pod-oomkilled.md", "must_mention": ["traffic"], "split": "holdout"}
+{"id": "q043", "question": "How do I read the last state of an OOMKilled container?", "source": "pod-oomkilled.md", "must_mention": ["lastState"], "split": "dev"}
+{"id": "q044", "question": "JVM heap ignores the container memory limit", "source": "pod-oomkilled.md", "must_mention": ["75"], "split": "holdout"}
+{"id": "q045", "question": "ErrImagePull with 'unauthorized' in the events", "source": "image-pull-backoff.md", "must_mention": ["imagePullSecret"], "split": "dev"}
+{"id": "q046", "question": "Where do I see why the image could not be pulled?", "source": "image-pull-backoff.md", "must_mention": ["Events"], "split": "holdout"}
+{"id": "q047", "question": "Pulls from ECR worked yesterday, now they fail with denied", "source": "image-pull-backoff.md", "must_mention": ["12 hours"], "split": "dev"}
+{"id": "q048", "question": "Image pulls fail in many namespaces at the same time", "source": "image-pull-backoff.md", "must_mention": ["platform team"], "split": "holdout"}
+{"id": "q049", "question": "Pod is in ImagePullBackOff, what does that mean?", "source": "image-pull-backoff.md", "must_mention": ["image"], "split": "dev"}
+{"id": "q050", "question": "The registry is rate limiting our image pulls, how do we avoid it?", "source": "image-pull-backoff.md", "must_mention": ["pull-through"], "split": "holdout"}
+{"id": "q051", "question": "Registry says denied when pulling a private image", "source": "image-pull-backoff.md", "must_mention": ["credentials"], "split": "dev"}
+{"id": "q052", "question": "Pod is Pending because of an untolerated taint", "source": "pod-pending.md", "must_mention": ["toleration"], "split": "holdout"}
+{"id": "q053", "question": "Scheduler reports Insufficient memory for my pod", "source": "pod-pending.md", "must_mention": ["requests"], "split": "dev"}
+{"id": "q054", "question": "The cluster autoscaler does not add nodes for pending pods", "source": "pod-pending.md", "must_mention": ["autoscaler"], "split": "holdout"}
+{"id": "q055", "question": "Volume is in another availability zone and the pod will not schedule", "source": "pod-pending.md", "must_mention": ["zone"], "split": "dev"}
+{"id": "q056", "question": "Autoscaler hit the node group maximum, pods still pending", "source": "pod-pending.md", "must_mention": ["platform team"], "split": "holdout"}
+{"id": "q057", "question": "Why would a pod never leave the Pending state?", "source": "pod-pending.md", "must_mention": ["scheduler"], "split": "dev"}
+{"id": "q058", "question": "My pod waits forever on its PVC", "source": "pod-pending.md", "must_mention": ["StorageClass"], "split": "holdout"}
+{"id": "q059", "question": "A node shows DiskPressure in its conditions", "source": "node-notready.md", "must_mention": ["describe node"], "split": "dev"}
+{"id": "q060", "question": "What logs do I check on a NotReady node?", "source": "node-notready.md", "must_mention": ["journalctl"], "split": "holdout"}
+{"id": "q061", "question": "kubelet restarted but the node is still NotReady after ten minutes", "source": "node-notready.md", "must_mention": ["replace"], "split": "dev"}
+{"id": "q062", "question": "How long before pods are evicted from a NotReady node?", "source": "node-notready.md", "must_mention": ["five minutes"], "split": "holdout"}
+{"id": "q063", "question": "Which flags do I need to drain a node with daemonsets and emptyDir volumes?", "source": "node-notready.md", "must_mention": ["--ignore-daemonsets"], "split": "dev"}
+{"id": "q064", "question": "Node went NotReady, should I drain it right away?", "source": "node-notready.md", "must_mention": ["cordon"], "split": "holdout"}
+{"id": "q065", "question": "Should I check containerd when a node is NotReady?", "source": "node-notready.md", "must_mention": ["containerd"], "split": "dev"}
+{"id": "q066", "question": "Disk on a host is at 95 percent, how do I find what is using it?", "source": "disk-full.md", "must_mention": ["du"], "split": "holdout"}
+{"id": "q067", "question": "How do I shrink the systemd journal to free space?", "source": "disk-full.md", "must_mention": ["vacuum-size"], "split": "dev"}
+{"id": "q068", "question": "Old container images fill up the node disk", "source": "disk-full.md", "must_mention": ["crictl rmi --prune"], "split": "holdout"}
+{"id": "q069", "question": "How do I find deleted files that still use space?", "source": "disk-full.md", "must_mention": ["lsof +L1"], "split": "dev"}
+{"id": "q070", "question": "A process keeps writing to a huge log file, how do I free the space safely?", "source": "disk-full.md", "must_mention": ["truncate"], "split": "holdout"}
+{"id": "q071", "question": "The database disk is full, can I delete some data files?", "source": "disk-full.md", "must_mention": ["database owner"], "split": "dev"}
+{"id": "q072", "question": "Writes fail with No space left on device", "source": "disk-full.md", "must_mention": ["df"], "split": "holdout"}
+{"id": "q073", "question": "Ingress returns 504 for a lot of requests", "source": "high-5xx-rate.md", "must_mention": ["dependency"], "split": "dev"}
+{"id": "q074", "question": "We see many 502 errors from the ingress", "source": "high-5xx-rate.md", "must_mention": ["upstream"], "split": "holdout"}
+{"id": "q075", "question": "Error rate went up right after a config change", "source": "high-5xx-rate.md", "must_mention": ["roll back"], "split": "dev"}
+{"id": "q076", "question": "When does the high 5xx alert fire?", "source": "high-5xx-rate.md", "must_mention": ["2 percent"], "split": "holdout"}
+{"id": "q077", "question": "Should I just raise the timeouts when we get 504s?", "source": "high-5xx-rate.md", "must_mention": ["slow dependency"], "split": "dev"}
+{"id": "q078", "question": "5xx above 10 percent for five minutes, what do I do?", "source": "high-5xx-rate.md", "must_mention": ["SEV-1"], "split": "holdout"}
+{"id": "q079", "question": "How do I check that the service has ready endpoints?", "source": "high-5xx-rate.md", "must_mention": ["kubectl get endpoints"], "split": "dev"}
+{"id": "q080", "question": "Our app gets connection pool timeouts from PostgreSQL", "source": "postgres-connections.md", "must_mention": ["pg_stat_activity"], "split": "holdout"}
+{"id": "q081", "question": "What timeout stops sessions that stay idle in a transaction?", "source": "postgres-connections.md", "must_mention": ["idle_in_transaction_session_timeout"], "split": "dev"}
+{"id": "q082", "question": "Can I restart the database to clear the connections?", "source": "postgres-connections.md", "must_mention": ["database owner"], "split": "holdout"}
+{"id": "q083", "question": "Which PgBouncer mode should we use in front of Postgres?", "source": "postgres-connections.md", "must_mention": ["transaction"], "split": "dev"}
+{"id": "q084", "question": "How do I find the oldest idle transactions?", "source": "postgres-connections.md", "must_mention": ["idle in transaction"], "split": "holdout"}
+{"id": "q085", "question": "Does changing max_connections need a restart?", "source": "postgres-connections.md", "must_mention": ["restart"], "split": "dev"}
+{"id": "q086", "question": "Too many clients on Postgres, what is the likely cause?", "source": "postgres-connections.md", "must_mention": ["close"], "split": "holdout"}
+{"id": "q087", "question": "How do I list the previous revisions of a Helm release?", "source": "rollback-release.md", "must_mention": ["helm history"], "split": "dev"}
+{"id": "q088", "question": "How do I undo a deployment made with plain manifests?", "source": "rollback-release.md", "must_mention": ["rollout undo"], "split": "holdout"}
+{"id": "q089", "question": "The bad release dropped a database column, should I roll back?", "source": "rollback-release.md", "must_mention": ["fix forward"], "split": "dev"}
+{"id": "q090", "question": "When should I use the rollback runbook?", "source": "rollback-release.md", "must_mention": ["30 minutes"], "split": "holdout"}
+{"id": "q091", "question": "Rollback with Helm and wait until it is done", "source": "rollback-release.md", "must_mention": ["--wait"], "split": "dev"}
+{"id": "q092", "question": "How do I see the rollout history of a deployment?", "source": "rollback-release.md", "must_mention": ["rollout history"], "split": "holdout"}
+{"id": "q093", "question": "The release ran a destructive migration, can I go back to the old version?", "source": "rollback-release.md", "must_mention": ["migration"], "split": "dev"}
+{"id": "q094", "question": "How do I check when a site's certificate expires?", "source": "tls-certificate-expiry.md", "must_mention": ["openssl"], "split": "holdout"}
+{"id": "q095", "question": "The certificate alert fired, how long until it expires?", "source": "tls-certificate-expiry.md", "must_mention": ["14 days"], "split": "dev"}
+{"id": "q096", "question": "Renewal worked but the ingress still serves the old certificate", "source": "tls-certificate-expiry.md", "must_mention": ["reload"], "split": "holdout"}
+{"id": "q097", "question": "Can I retry the Let's Encrypt request in a loop until it works?", "source": "tls-certificate-expiry.md", "must_mention": ["5 per week"], "split": "dev"}
+{"id": "q098", "question": "Our certificate comes from an external CA and is expiring", "source": "tls-certificate-expiry.md", "must_mention": ["security team"], "split": "holdout"}
+{"id": "q099", "question": "How do I force cert-manager to renew a certificate?", "source": "tls-certificate-expiry.md", "must_mention": ["cmctl renew"], "split": "dev"}
+{"id": "q100", "question": "HTTP-01 challenge does not complete", "source": "tls-certificate-expiry.md", "must_mention": ["HTTP-01"], "split": "holdout"}
+{"id": "q101", "question": "How do I reset my laptop VPN password?", "source": null, "must_mention": ["no runbook"], "split": "dev"}
+{"id": "q102", "question": "Which Redis eviction policy is best for a session store?", "source": null, "must_mention": ["no runbook"], "split": "holdout"}
+{"id": "q103", "question": "How do I scale a Cassandra ring to more nodes?", "source": null, "must_mention": ["no runbook"], "split": "dev"}
+{"id": "q104", "question": "What is our SLA with the payment provider?", "source": null, "must_mention": ["no runbook"], "split": "holdout"}
+{"id": "q105", "question": "How do I tune Elasticsearch shard sizes?", "source": null, "must_mention": ["no runbook"], "split": "dev"}

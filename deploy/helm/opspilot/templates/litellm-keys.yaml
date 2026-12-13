@@ -1,0 +1,58 @@
+{{- /*
+LiteLLM's own database, and the virtual keys that programs use instead of the master key.
+The key values are made once and kept across upgrades, like the Grafana password.
+*/ -}}
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: litellm
+spec:
+  name: litellm
+  owner: opspilot
+  cluster: { name: db }
+---
+{{- $keys := lookup "v1" "Secret" .Release.Namespace "litellm-keys" }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: litellm-keys
+type: Opaque
+data:
+  {{- range $name := list "app" "eval" }}
+  {{ $name }}: {{ if and $keys (hasKey $keys.data $name) }}{{ index $keys.data $name }}{{ else }}{{ printf "sk-%s" (randAlphaNum 40) | b64enc }}{{ end }}
+  {{- end }}
+---
+# Creates the keys in LiteLLM, or brings their limits up to date, after every install.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: litellm-keys
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 6
+  template:
+    metadata: { labels: { app: litellm-keys } }
+    spec:
+      {{- include "opspilot.podSecurity" . | nindent 6 }}
+      restartPolicy: Never
+      containers:
+        - name: keys
+          image: {{ include "opspilot.image" . }}
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          command: [python, -m, app.llm_keys, app, eval]
+          env:
+            - { name: HOME, value: /tmp }
+            - { name: LITELLM_BASE_URL, value: "http://litellm:4000" }
+            - name: LITELLM_MASTER_KEY
+              valueFrom: { secretKeyRef: { name: opspilot, key: LITELLM_MASTER_KEY } }
+            - name: LITELLM_KEY_APP
+              valueFrom: { secretKeyRef: { name: litellm-keys, key: app } }
+            - name: LITELLM_KEY_EVAL
+              valueFrom: { secretKeyRef: { name: litellm-keys, key: eval } }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }]
+      volumes: [{ name: tmp, emptyDir: { sizeLimit: 1Gi } }]

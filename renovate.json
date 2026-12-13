@@ -1,0 +1,74 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Only what Dependabot cannot see: images pinned by digest in the Helm values and in the workflows, and the hooks in .pre-commit-config.yaml. Dependabot (.github/dependabot.yml) keeps the rest.",
+  "extends": [
+    "config:recommended",
+    "docker:pinDigests"
+  ],
+  "enabledManagers": [
+    "custom.regex",
+    "pre-commit"
+  ],
+  "minimumReleaseAge": "7 days",
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "packageRules": [
+    {
+      "description": "Broken on purpose: the demo service whose image does not exist",
+      "matchPackageNames": [
+        "docker.io/library/busybox"
+      ],
+      "enabled": false
+    },
+    {
+      "groupName": "images",
+      "matchDatasources": [
+        "docker"
+      ]
+    },
+    {
+      "description": "Compose and the Dockerfile are Dependabot's, except images on ghcr.io: that registry gives no release date, so Dependabot cannot wait 7 days for them",
+      "matchFileNames": [
+        "docker-compose.yml",
+        "Dockerfile"
+      ],
+      "enabled": false
+    },
+    {
+      "matchFileNames": [
+        "docker-compose.yml",
+        "Dockerfile"
+      ],
+      "matchPackageNames": [
+        "ghcr.io/**"
+      ],
+      "enabled": true
+    },
+    {
+      "groupName": "pre-commit hooks",
+      "matchManagers": [
+        "pre-commit"
+      ]
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Every image pinned by digest: workflows, Helm values, and the ghcr.io images of Compose and the Dockerfile",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/.+\\.yml$/",
+        "/^deploy/helm/opspilot/values\\.yaml$/",
+        "/^docker-compose\\.yml$/",
+        "/^Dockerfile$/"
+      ],
+      "matchStrings": [
+        "[\\s=](?<depName>[a-z0-9.\\-/]+):(?<currentValue>[a-zA-Z0-9.\\-]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "pre-commit": {
+    "enabled": true
+  }
+}

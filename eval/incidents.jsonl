@@ -1,0 +1,7 @@
+{"query": "payments-api is down, users cannot pay\ncheckout-web-6d4f is in ImagePullBackOff\npayments-api-7c9d is in CrashLoopBackOff, 14 restarts, last exit code 1\nERROR required environment variable DB_PASSWORD is not set", "sources": ["pod-crashloopbackoff.md", "image-pull-backoff.md"]}
+{"query": "report-worker keeps restarting\nreport-worker-5f6b restarted 6 times, exit 137, OOMKilled\nmemory 120, 230, 350, 470, 511 MiB, limit 512 MiB", "sources": ["pod-oomkilled.md"]}
+{"query": "checkout is broken\ncheckout-web-6d4f is Pending, ImagePullBackOff\nFailed to pull image checkout-web:3.1.9: manifest unknown", "sources": ["image-pull-backoff.md"]}
+{"query": "orders return 503\norders-5d9c readiness probe failing, service has no ready endpoints\nFATAL: sorry, too many clients already", "sources": ["high-5xx-rate.md", "postgres-connections.md"]}
+{"query": "several pods vanished\nnode worker-3 is NotReady, kubelet stopped sending heartbeats\nweb-6f7d is Pending, FailedScheduling: Insufficient cpu", "sources": ["node-notready.md", "pod-pending.md"]}
+{"query": "database is refusing writes\nno space left on device on /var/lib/postgresql", "sources": ["disk-full.md"]}
+{"query": "errors since the 14:00 release\ningress 502 rate 18 percent, started two minutes after deploy of checkout 3.2.0", "sources": ["high-5xx-rate.md", "rollback-release.md"]}

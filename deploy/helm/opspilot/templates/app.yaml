@@ -1,0 +1,149 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp
+spec:
+  selector: { app: mcp }
+  ports: [{ port: 8001 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp
+spec:
+  selector: { matchLabels: { app: mcp } }
+  template:
+    metadata: { labels: { app: mcp } }
+    spec:
+      {{- include "opspilot.podSecurityWithToken" . | nindent 6 }}
+      serviceAccountName: mcp
+      containers:
+        - name: mcp
+          image: {{ include "opspilot.image" . }}
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          command: [python, -m, mcp_server.server]
+          env:
+            - { name: HOME, value: /tmp }
+            - { name: MCP_HOST, value: 0.0.0.0 }
+            - { name: CLUSTER_BACKEND, value: {{ .Values.cluster.backend }} }
+            - { name: CLUSTER_NAMESPACE, value: {{ .Values.cluster.namespace }} }
+            {{- if .Values.observability.enabled }}
+            - { name: PROMETHEUS_URL, value: "http://prometheus:9090" }
+            {{- end }}
+            - { name: WEAVIATE_URL, value: "http://weaviate:8080" }
+            - name: WEAVIATE_API_KEY
+              {{- include "opspilot.internalKey" "weaviate-read" | nindent 14 }}
+          {{- include "opspilot.tcpProbes" (dict "port" 8001) | nindent 10 }}
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 768Mi }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }]
+      volumes: [{ name: tmp, emptyDir: { sizeLimit: 1Gi } }]
+---
+# NodePort, so that an SSM tunnel can reach it. The firewall lets nobody in from outside.
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+spec:
+  type: NodePort
+  selector: { app: api }
+  ports: [{ port: 8000, nodePort: 30800 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  selector: { matchLabels: { app: api } }
+  template:
+    metadata: { labels: { app: api } }
+    spec:
+      {{- include "opspilot.podSecurity" . | nindent 6 }}
+      initContainers:
+        - name: migrate
+          image: {{ include "opspilot.image" . }}
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          command: [alembic, upgrade, head]
+          env:
+            - { name: HOME, value: /tmp }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: db-app, key: uri } }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 256Mi }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }]
+      containers:
+        - name: api
+          image: {{ include "opspilot.image" . }}
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          env:
+            {{- include "opspilot.keys" . | nindent 12 }}
+            - { name: HOME, value: /tmp }
+            - { name: LITELLM_BASE_URL, value: "http://litellm:4000" }
+            - name: LITELLM_API_KEY
+              valueFrom: { secretKeyRef: { name: litellm-keys, key: app } }
+            # Hashes only; the keys are in the same Secret, for the people who hand them out.
+            - name: API_KEYS
+              valueFrom: { secretKeyRef: { name: api-keys, key: API_KEYS } }
+            - { name: WEAVIATE_URL, value: "http://weaviate:8080" }
+            - name: WEAVIATE_API_KEY
+              {{- include "opspilot.internalKey" "weaviate-read" | nindent 14 }}
+            - { name: MCP_URL, value: "http://mcp:8001/mcp" }
+            - name: REDIS_PASSWORD
+              {{- include "opspilot.internalKey" "redis" | nindent 14 }}
+            - { name: REDIS_URL, value: "redis://:$(REDIS_PASSWORD)@redis:6379" }
+            {{- if .Values.observability.enabled }}
+            - { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://tempo:4318" }
+            - { name: OTEL_SERVICE_NAME, value: opspilot-api }
+            {{- end }}
+            - { name: PROMPT_SOURCE, value: langfuse }
+            {{- if .Values.publicUrl }}
+            - { name: PUBLIC_URL, value: {{ .Values.publicUrl | quote }} }
+            {{- end }}
+            - { name: ONLINE_EVAL_SAMPLE_RATE, value: {{ .Values.onlineEvalSampleRate | quote }} }
+            - { name: INCIDENT_TABLE, value: {{ .Values.incidentTable }} }
+            - { name: AWS_DEFAULT_REGION, value: {{ .Values.region }} }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: db-app, key: uri } }
+          # Liveness and startup ask /livez, which answers by itself: a probe that depended on a
+          # neighbour would restart a healthy api whenever the neighbour is down. Readiness asks
+          # /readyz, which checks the database, Weaviate, LiteLLM and Redis: no traffic until they answer.
+          {{- include "opspilot.httpProbes" (dict "path" "/livez" "ready" "/readyz" "port" 8000) | nindent 10 }}
+          resources:
+            requests: { cpu: 100m, memory: 512Mi }
+            limits: { memory: 2Gi }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }]
+      volumes: [{ name: tmp, emptyDir: { sizeLimit: 1Gi } }]
+---
+# Loads the runbooks into Weaviate after every install.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ingest
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 6
+  template:
+    metadata: { labels: { app: ingest } }
+    spec:
+      {{- include "opspilot.podSecurity" . | nindent 6 }}
+      restartPolicy: Never
+      containers:
+        - name: ingest
+          image: {{ include "opspilot.image" . }}
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          command: [python, -m, app.ingest]
+          env:
+            - { name: HOME, value: /tmp }
+            - { name: WEAVIATE_URL, value: "http://weaviate:8080" }
+            # The only program that may write to Weaviate
+            - name: WEAVIATE_API_KEY
+              {{- include "opspilot.internalKey" "weaviate-write" | nindent 14 }}
+          resources:
+            requests: { cpu: 50m, memory: 256Mi }
+            limits: { memory: 1Gi }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }]
+      volumes: [{ name: tmp, emptyDir: { sizeLimit: 1Gi } }]

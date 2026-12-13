@@ -1,0 +1,22 @@
+# Like the demo services of the real chart: in another namespace, broken on purpose, never ready.
+# A deploy must not wait for it, and Argo CD must not count it into the health of the application.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Release.Namespace }}-neighbour
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: broken
+  namespace: {{ .Release.Namespace }}-neighbour
+  annotations:
+    argocd.argoproj.io/ignore-healthcheck: "true"
+spec:
+  selector: { matchLabels: { app: broken } }
+  template:
+    metadata: { labels: { app: broken } }
+    spec:
+      containers:
+        - name: broken
+          image: busybox:this-tag-does-not-exist

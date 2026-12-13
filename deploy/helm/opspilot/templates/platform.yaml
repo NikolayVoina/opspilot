@@ -1,0 +1,213 @@
+{{- if .Values.externalSecrets.enabled }}
+# Copies the keys from AWS Secrets Manager, using the server's own AWS role.
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: aws
+spec:
+  provider:
+    aws:
+      service: SecretsManager
+      region: {{ .Values.region }}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: opspilot
+spec:
+  refreshInterval: 1h
+  secretStoreRef: { name: aws, kind: SecretStore }
+  target: { name: opspilot }
+  data:
+    # A secret of its own, made at random by Terraform; nobody types it.
+    - secretKey: LITELLM_SALT_KEY
+      remoteRef: { key: {{ .Values.saltSecret }} }
+  dataFrom:
+    - extract: { key: {{ .Values.awsSecret }} }
+---
+{{- end }}
+# CloudNativePG makes the database and a secret `db-app` with its address.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: db
+spec:
+  instances: 1
+  storage: { size: 2Gi }
+  bootstrap:
+    initdb: { database: opspilot, owner: opspilot }
+  resources:
+    requests: { cpu: 50m, memory: 256Mi }
+    limits: { memory: 512Mi }
+---
+# A cache, so nothing is written to disk: after a restart it is simply empty.
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+spec:
+  selector: { app: redis }
+  ports: [{ port: 6379 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+spec:
+  selector: { matchLabels: { app: redis } }
+  template:
+    metadata: { labels: { app: redis } }
+    spec:
+      {{- include "opspilot.podSecurity" . | nindent 6 }}
+      containers:
+        - name: redis
+          image: {{ .Values.redisImage }}
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          # Kubernetes puts the password in place of $(REDIS_PASSWORD) when it starts the container.
+          args: [redis-server, --save, "", --appendonly, "no", --maxmemory, 64mb, --maxmemory-policy, allkeys-lru,
+                 --requirepass, $(REDIS_PASSWORD)]
+          env:
+            - name: REDIS_PASSWORD
+              {{- include "opspilot.internalKey" "redis" | nindent 14 }}
+          {{- include "opspilot.tcpProbes" (dict "port" 6379 "startup" 12) | nindent 10 }}
+          resources:
+            requests: { cpu: 20m, memory: 32Mi }
+            limits: { memory: 128Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: weaviate
+spec:
+  selector: { app: weaviate }
+  ports:
+    - { name: http, port: 8080 }
+    - { name: grpc, port: 50051 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: weaviate
+spec:
+  serviceName: weaviate
+  selector: { matchLabels: { app: weaviate } }
+  template:
+    metadata: { labels: { app: weaviate } }
+    spec:
+      {{- include "opspilot.podSecurity" . | nindent 6 }}
+      containers:
+        - name: weaviate
+          image: {{ .Values.weaviateImage }}
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          args: [--host, 0.0.0.0, --port, "8080", --scheme, http]
+          env:
+            - { name: QUERY_DEFAULTS_LIMIT, value: "25" }
+            # Nobody gets in without a key. Two keys, two users: `ingest` may change the data,
+            # `reader` (the api and the mcp server) may only read it.
+            - { name: AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED, value: "false" }
+            - { name: AUTHENTICATION_APIKEY_ENABLED, value: "true" }
+            - name: WRITE_KEY
+              {{- include "opspilot.internalKey" "weaviate-write" | nindent 14 }}
+            - name: READ_KEY
+              {{- include "opspilot.internalKey" "weaviate-read" | nindent 14 }}
+            - { name: AUTHENTICATION_APIKEY_ALLOWED_KEYS, value: "$(WRITE_KEY),$(READ_KEY)" }
+            - { name: AUTHENTICATION_APIKEY_USERS, value: "ingest,reader" }
+            - { name: AUTHORIZATION_ADMINLIST_ENABLED, value: "true" }
+            - { name: AUTHORIZATION_ADMINLIST_USERS, value: ingest }
+            - { name: AUTHORIZATION_ADMINLIST_READONLY_USERS, value: reader }
+            # It would report usage to its maker; the network policy lets it call nobody anyway.
+            - { name: DISABLE_TELEMETRY, value: "true" }
+            - { name: PERSISTENCE_DATA_PATH, value: /var/lib/weaviate }
+            - { name: DEFAULT_VECTORIZER_MODULE, value: none }
+            - { name: CLUSTER_HOSTNAME, value: node1 }
+          {{- include "opspilot.httpProbes" (dict "path" "/v1/.well-known/live" "ready" "/v1/.well-known/ready" "port" 8080) | nindent 10 }}
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 1Gi }
+          volumeMounts: [{ name: data, mountPath: /var/lib/weaviate }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 2Gi } }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: litellm
+data:
+  config.yaml: |
+    {{- include "opspilot.litellmConfig" . | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: litellm
+spec:
+  selector: { app: litellm }
+  ports: [{ port: 4000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: litellm
+spec:
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: litellm } }
+  template:
+    metadata:
+      labels: { app: litellm }
+      annotations:
+        config: {{ include "opspilot.litellmConfig" . | sha256sum }}
+    spec:
+      {{- include "opspilot.podSecurity" . | nindent 6 }}
+      containers:
+        - name: litellm
+          image: {{ .Values.litellmImage }}
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          args: [--config, /app/config.yaml, --port, "4000"]
+          env:
+            {{- include "opspilot.keys" . | nindent 12 }}
+            - { name: HOME, value: /tmp }
+            - name: LITELLM_MASTER_KEY
+              valueFrom: { secretKeyRef: { name: opspilot, key: LITELLM_MASTER_KEY } }
+            # Encrypts what LiteLLM stores in its database. Must never change once set.
+            - name: LITELLM_SALT_KEY
+              valueFrom: { secretKeyRef: { name: opspilot, key: LITELLM_SALT_KEY } }
+            - name: DB_USER
+              valueFrom: { secretKeyRef: { name: db-app, key: username } }
+            - name: DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: db-app, key: password } }
+            - { name: DATABASE_URL, value: "postgresql://$(DB_USER):$(DB_PASSWORD)@db-rw:5432/litellm" }
+            {{- with .Values.selfhosted.runpod.baseUrl }}
+            # Our own model on RunPod: the restricted key comes from the AWS secret, like the others.
+            - { name: SELFHOSTED_BASE_URL, value: {{ . | quote }} }
+            - name: SELFHOSTED_API_KEY
+              valueFrom: { secretKeyRef: { name: opspilot, key: RUNPOD_API_KEY } }
+            {{- else }}
+            - { name: SELFHOSTED_BASE_URL, value: "http://selfhosted:8000/v1" }
+            - { name: SELFHOSTED_API_KEY, value: none }
+            {{- end }}
+            - { name: REDIS_HOST, value: redis }
+            - { name: REDIS_PORT, value: "6379" }
+            - name: REDIS_PASSWORD
+              {{- include "opspilot.internalKey" "redis" | nindent 14 }}
+            - name: ANTHROPIC_API_KEY
+              valueFrom: { secretKeyRef: { name: opspilot, key: ANTHROPIC_API_KEY } }
+            {{- if .Values.bedrock.enabled }}
+            # Bedrock, the second provider: no key, LiteLLM signs with the server's IAM role,
+            # which it reads from the metadata address (see templates/network.yaml).
+            - { name: AWS_REGION, value: {{ .Values.region | quote }} }
+            {{- end }}
+          # The first start also creates the tables in the database, so it gets five minutes.
+          {{- include "opspilot.httpProbes" (dict "path" "/health/liveliness" "port" 4000) | nindent 10 }}
+          resources:
+            requests: { cpu: 100m, memory: 768Mi }
+            limits: { memory: 2Gi }
+          volumeMounts:
+            - { name: config, mountPath: /app/config.yaml, subPath: config.yaml }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: tmp, emptyDir: { sizeLimit: 1Gi } }
+        - name: config
+          configMap: { name: litellm }

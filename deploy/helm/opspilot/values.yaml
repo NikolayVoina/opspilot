@@ -1,0 +1,92 @@
+# The image of the api and mcp pods; the deploy sets it.
+image: ""
+# With Argo CD the image comes in two halves instead: the registry is known on the server,
+# the digest is a line in Git (deploy/environments/server/values.yaml).
+imageRepository: ""
+imageDigest: ""
+# The LiteLLM config as text. Empty: the chart reads files/litellm.yaml, copied in when it is packaged.
+litellmConfig: ""
+region: eu-central-1
+# The Langfuse environment of this install's traces: lowercase letters, digits, - and _.
+environment: production
+# The share of live incident reports that a stronger model grades (0 turns it off). Each grade is
+# one call to the `judge` model, about 1 to 2 cents, inside the api key's daily budget.
+onlineEvalSampleRate: 0.1
+# The address other agents reach the api at, written into the A2A Agent Card. Empty: the api's
+# default, http://localhost:8000, which is right for the SSM tunnel.
+publicUrl: ""
+# The secret in AWS Secrets Manager
+awsSecret: opspilot/app
+# Off only in CI, where there is no AWS and the test makes the Kubernetes secret itself.
+externalSecrets:
+  enabled: true
+# Admission check of image signatures (templates/signatures.yaml). Needs the Sigstore
+# policy-controller in the cluster, so the deploy turns it on, not the default.
+signatures:
+  enabled: false
+  # warn: an unsigned image starts, with a warning. enforce: it does not start.
+  # Stays on warn until one signed deploy has been seen to pass.
+  mode: warn
+  issuer: https://token.actions.githubusercontent.com
+  subject: https://github.com/NikolayVoina/opspilot/.github/workflows/deploy.yml@refs/heads/main
+# Who may call the api, and how many requests a minute each. A key is made for each name.
+apiClients:
+  demo: { perMinute: 30 }
+saltSecret: opspilot/litellm-salt   # made by infra/base, one plain string
+# Where the CloudNativePG operator runs; the network policy lets it reach the database.
+cnpgNamespace: cnpg-system
+# The DynamoDB table that keeps incidents after the server is gone
+incidentTable: opspilot-incidents
+redisImage: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+# Where the diagnostics agent looks: `kubernetes` reads the namespace below,
+# `fixtures` reads the made-up cluster in fixtures/cluster.json.
+cluster:
+  backend: kubernetes
+  namespace: demo
+  # Services in that namespace that are broken on purpose, to have something to investigate
+  demo: true
+# Prometheus, Tempo, Loki, Alloy and Grafana. Grafana is at http://localhost:3300 through the SSM tunnel.
+observability:
+  enabled: true
+  prometheusImage: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+  tempoImage: grafana/tempo:2.10.11@sha256:e9b87299373f864bcab2ec24e7c65a02569128587f7db375fd2f6d7a0cd2a745
+  lokiImage: grafana/loki:3.7.11@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e
+  alloyImage: grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189
+  grafanaImage: grafana/grafana:13.3.3@sha256:0446304a3080a17bd1a795e37471547791d04ca3a72f40279013202e04a61e64
+# Our own model behind the LiteLLM alias `selfhosted` (templates/selfhosted.yaml). Both off.
+selfhosted:
+  gpu_enabled: false   # vLLM; needs a GPU node, which the AWS quota does not allow yet
+  cpu_enabled: false   # llama.cpp with a small model on the CPU, for the comparison without a GPU
+  # vLLM on a RunPod GPU instead (infra/runpod): its `openai_base_url` output. Empty: the cluster's own.
+  # Needs RUNPOD_API_KEY, a key restricted to that endpoint, in the AWS secret opspilot/app.
+  runpod:
+    baseUrl: ""
+  # Run the model as a KServe InferenceService, with KEDA adding copies when requests queue up.
+  # Off: a plain Deployment with one copy. Needs KServe and KEDA installed in the cluster.
+  kserve:
+    enabled: false
+    minReplicas: 1        # never zero: with no copy there is no queue to measure, so nothing would wake it
+    maxReplicas: 2        # each copy of the GPU model needs a GPU node of its own
+    waitingPerReplica: 2  # add a copy for every 2 requests that wait in the queue
+    kedaNamespace: keda
+  vllm:
+    image: vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+    model: Qwen/Qwen2.5-7B-Instruct-AWQ   # 4-bit, fits the 24 GB of an L4 with room for the cache
+    maxModelLen: 8192
+    gpuMemoryUtilization: 0.9
+    nodeSelector: { node.kubernetes.io/instance-type: g6.xlarge }
+  llamacpp:
+    # The server tag, as built on 2026-12-12 and pinned by digest; llama.cpp tags every build.
+    image: ghcr.io/ggml-org/llama.cpp:server@sha256:1eef6a3a759a0c400eb31cd67ce1a2b881be9fb5f0e1d35368909d2f14fd3316
+    modelRepo: Qwen/Qwen2.5-1.5B-Instruct-GGUF
+    modelFile: qwen2.5-1.5b-instruct-q4_k_m.gguf
+    ctxSize: 8192
+    threads: 2
+weaviateImage: semitechnologies/weaviate:1.41.3@sha256:e300d41faf1cff599b567b3120c658a5bb7edc7eef8334951316cafb2ae814c2
+# A release at least a few days old, pinned by digest: a tag can be moved, a digest cannot.
+# Claude on Amazon Bedrock as the second provider behind LiteLLM (alias fast-bedrock, ADR-0016).
+# On: the LiteLLM pod may use the server's IAM role. Off: it gets no AWS identity, and the
+# fallback goes straight to fast-backup.
+bedrock:
+  enabled: true
+litellmImage: ghcr.io/berriai/litellm:v1.113.1@sha256:e66ca4822ce39747f4e27137370bc426d49432d5f0097ea23dfc4aafa4980aab

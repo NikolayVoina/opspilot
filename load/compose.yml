@@ -1,0 +1,9 @@
+# Added on top of docker-compose.yml for the load test:
+#   docker compose -f docker-compose.yml -f load/compose.yml up -d --build
+services:
+  litellm:
+    volumes:
+      - ./load/litellm.yaml:/app/config.yaml:ro
+  api:
+    environment:
+      PROMPT_SOURCE: files

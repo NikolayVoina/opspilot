@@ -1,0 +1,24 @@
+{{- /*
+API keys of the clients of OpsPilot. The api keeps only their SHA-256 hashes (API_KEYS); the keys
+themselves stay in this Secret, made once and kept across upgrades. To read the demo key:
+  kubectl get secret api-keys -o jsonpath='{.data.demo}' | base64 -d
+*/ -}}
+{{- $old := lookup "v1" "Secret" .Release.Namespace "api-keys" }}
+{{- $hashes := dict }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: api-keys
+type: Opaque
+data:
+  {{- range $name, $client := .Values.apiClients }}
+  {{- $key := "" }}
+  {{- if and $old (hasKey $old.data $name) }}
+  {{- $key = index $old.data $name | b64dec }}
+  {{- else }}
+  {{- $key = printf "op-%s" (randAlphaNum 43) }}
+  {{- end }}
+  {{- $_ := set $hashes $name (dict "sha256" (sha256sum $key) "per_minute" $client.perMinute) }}
+  {{ $name }}: {{ $key | b64enc }}
+  {{- end }}
+  API_KEYS: {{ toJson $hashes | b64enc }}

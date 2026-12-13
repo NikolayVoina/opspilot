@@ -1,0 +1,76 @@
+name: load
+# A load test with k6: is the API still fast enough when many people ask at once?
+# The model is replaced by a fixed answer after a pause (load/litellm.yaml), so the run is free
+# and measures our own code. Every Monday, when the test or the API changes, or by hand.
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  pull_request:
+    # Also when the API or its stack changes, so a renamed route breaks here and not next Monday.
+    paths: ["load/**", ".github/workflows/load.yml", "app/**", "docker-compose.yml", "Dockerfile"]
+  workflow_dispatch:
+    inputs:
+      ask_rate: { description: "Questions per second at the peak", default: "5" }
+      read_rate: { description: "Reads per second", default: "20" }
+permissions:
+  contents: read
+concurrency:
+  group: load-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  k6:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COMPOSE_FILE: docker-compose.yml:load/compose.yml
+      ASK_RATE: ${{ inputs.ask_rate || '5' }}
+      READ_RATE: ${{ inputs.read_rate || '20' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The runner's disk arrives about 80% full, mostly with tools we do not use, and the images of
+      # the stack add several GB. Weaviate turns read-only when its disk is over 90% full
+      # ("store is read-only due to: resource pressure"), and then the runbooks cannot be loaded.
+      - name: Free disk space on the runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1.3.0
+        with: { k6-version: "2.4.0" }
+      - name: Start the stack with the mock model
+        run: |
+          key="sk-$(openssl rand -hex 24)"
+          echo "::add-mask::$key"
+          echo "LITELLM_MASTER_KEY=$key" >> "$GITHUB_ENV"
+          # A client key for k6, as app/auth.py wants it: the api gets only the hash. The limit is
+          # set far above the test's traffic, so the count in Redis is exercised but never says no.
+          client="op-$(openssl rand -hex 24)"
+          echo "::add-mask::$client"
+          echo "API_KEY=$client" >> "$GITHUB_ENV"
+          hash=$(printf %s "$client" | sha256sum | cut -d' ' -f1)
+          export API_KEYS="{\"k6\": {\"sha256\": \"$hash\", \"per_minute\": 100000}}"
+          LITELLM_MASTER_KEY="$key" docker compose up -d --build
+          curl -sf --retry 40 --retry-delay 3 --retry-all-errors localhost:8080/v1/.well-known/ready
+          curl -sf --retry 40 --retry-delay 3 --retry-all-errors localhost:4000/health/liveliness
+          curl -sf --retry 40 --retry-delay 3 --retry-all-errors localhost:8000/readyz
+      - name: Load the runbooks and fill the incident list
+        run: |
+          df -h /
+          docker compose run --rm api python -m app.ingest
+          docker compose exec -T api python - < load/seed.py
+      - name: One question first, so a broken stack fails here and not as 500 red requests
+        run: |
+          curl -sf --max-time 120 -X POST localhost:8000/v1/ask -H 'content-type: application/json' \
+            -H "Authorization: Bearer $API_KEY" \
+            -d '{"question":"Pod is in CrashLoopBackOff, what do I check first?"}'
+      # Another team's agent, played by eval/a2a_peer.py: reads the Agent Card, signs in the way the
+      # card says, hands over an incident and follows the task on the stream to its report.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: An agent delegates an incident over A2A
+        run: uv run --frozen python -m eval.a2a_peer http://localhost:8000
+      - name: Run k6
+        run: k6 run load/api.js
+      - name: Show the numbers on the run page
+        if: always()
+        run: '[ -f load-summary.md ] && cat load-summary.md >> "$GITHUB_STEP_SUMMARY" || true'
+      - if: failure()
+        run: docker compose logs --tail 80

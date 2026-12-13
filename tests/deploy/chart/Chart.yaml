@@ -1,0 +1,5 @@
+apiVersion: v2
+name: stub
+description: The smallest chart with the two things deploy.sh relies on, an image value and an api on port 30800
+type: application
+version: 0.0.1

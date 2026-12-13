@@ -1,0 +1,41 @@
+# promtool test rules rules_test.yml
+rule_files: [rules.yml]
+evaluation_interval: 1m
+tests:
+  - name: half of the answers fail
+    interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{route="/v1/ask",status="200"}'
+        values: 0+10x80
+      - series: 'http_server_request_duration_seconds_count{route="/v1/ask",status="500"}'
+        values: 0+10x80
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: ErrorBudgetFastBurn
+        exp_alerts:
+          - exp_labels: { severity: page }
+            exp_annotations:
+              summary: More than 14% of answers fail; at this rate the week's error budget lasts 12 hours.
+  - name: all answers succeed
+    interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{route="/v1/ask",status="200"}'
+        values: 0+10x80
+      - series: 'http_server_request_duration_seconds_count{route="/v1/ask",status="500"}'
+        values: 0x80
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: ErrorBudgetFastBurn
+        exp_alerts: []
+  - name: the api is gone
+    interval: 1m
+    input_series:
+      - series: 'up{job="api"}'
+        values: 1 1 0 0 0 0
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ApiDown
+        exp_alerts:
+          - exp_labels: { job: api, severity: page }
+            exp_annotations:
+              summary: Prometheus cannot reach the api.

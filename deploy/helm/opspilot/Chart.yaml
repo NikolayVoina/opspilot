@@ -1,0 +1,5 @@
+apiVersion: v2
+name: opspilot
+description: OpsPilot on one small Kubernetes server
+type: application
+version: 0.1.0

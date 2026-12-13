@@ -1,0 +1,64 @@
+# One OpenAI-compatible endpoint for every model.
+# The application always calls a model by its alias (fast, selfhosted); the provider is chosen here.
+# Claude models name no key: LiteLLM reads ANTHROPIC_API_KEY when it is set (the server, a laptop),
+# and otherwise trades a workload identity token for a short-lived one (CI, .github/wif-compose.yml).
+model_list:
+  - model_name: fast
+    litellm_params:
+      model: anthropic/claude-haiku-5-5
+  # The same model from a second provider: Amazon Bedrock, inside our AWS account. Used when the
+  # Anthropic API fails, so an outage of one provider does not stop the agents (ADR-0016).
+  # `eu.` is the EU cross-Region inference profile: Bedrock picks a Region with free capacity,
+  # but only inside the EU. No key here: LiteLLM signs with the AWS role it runs under (the
+  # server's IAM role, or short-lived SSO credentials on a laptop).
+  - model_name: fast-bedrock
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-haiku-5-5
+      aws_region_name: os.environ/AWS_REGION
+  # The last resort: an older model, served by other capacity.
+  - model_name: fast-backup
+    litellm_params:
+      model: anthropic/claude-haiku-4-5
+  # The eval judge: a different and stronger model than the one it judges.
+  - model_name: judge
+    litellm_params:
+      model: anthropic/claude-sonnet-5-5
+  # Our own model: vLLM on a GPU (RunPod, or a GPU node), or llama.cpp on the CPU. All speak the
+  # OpenAI API. The key is "none" for the ones in the cluster, a restricted RunPod key for RunPod.
+  - model_name: selfhosted
+    litellm_params:
+      model: openai/selfhosted
+      api_base: os.environ/SELFHOSTED_BASE_URL
+      api_key: os.environ/SELFHOSTED_API_KEY
+      # A small model on a CPU writes slowly, and a RunPod worker may first have to start (cold
+      # start, a few minutes); the default 60 seconds would cut either off.
+      timeout: 300
+      # Free per token, so the cost of the server is counted apart, per hour
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+
+litellm_settings:
+  callbacks: ["langfuse"]   # every model call is sent to Langfuse
+  num_retries: 2
+  request_timeout: 60
+  # Exactly the same request within 15 minutes gets the stored answer from Redis, free.
+  # If Redis is down, the gateway simply calls the model.
+  cache: true
+  cache_params:
+    type: redis
+    host: os.environ/REDIS_HOST
+    port: os.environ/REDIS_PORT
+    password: os.environ/REDIS_PASSWORD
+    ttl: 900
+
+router_settings:
+  # In order: the same model from another provider first, then an older model.
+  fallbacks: [{ "fast": ["fast-bedrock", "fast-backup"] }]
+
+# The master key is for admins only. Programs get virtual keys with budgets and rate limits
+# (app/llm_keys.py), and LiteLLM keeps them and their spend in PostgreSQL.
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  # Without a database LiteLLM still answers with the keys it already has in memory.
+  allow_requests_on_db_unavailable: true

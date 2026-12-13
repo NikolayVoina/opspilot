@@ -1,0 +1,259 @@
+{{- /*
+Who may talk to whom. The first policy forbids every connection, in and out, for every pod of
+this namespace; each policy after it allows one pod exactly what it needs. A program that is
+broken into can then reach only its own neighbours, not the whole cluster or the internet.
+
+A connection passes only when the sender's egress and the receiver's ingress both allow it.
+*/ -}}
+{{- define "opspilot.pod" -}}
+- to: [{ podSelector: { matchLabels: { {{ .label | default "app" }}: {{ .name }} } } }]
+  ports: [{{ range $i, $p := .ports }}{{ if $i }}, {{ end }}{ protocol: TCP, port: {{ $p }} }{{ end }}]
+{{- end }}
+
+{{- /* Public addresses over HTTPS: Anthropic, Langfuse, AWS, the model files on Hugging Face.
+       Addresses inside the cluster, private networks and the metadata address are left out. */ -}}
+{{- define "opspilot.web" -}}
+- to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+        except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+  ports: [{ protocol: TCP, port: 443 }]
+{{- end }}
+
+{{- /* The Kubernetes API server. It lives on the node, at an address that differs per cluster,
+       so the rule names its ports and not its address. */ -}}
+{{- define "opspilot.kubeApi" -}}
+- to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [169.254.0.0/16] } }]
+  ports: [{ protocol: TCP, port: 443 }, { protocol: TCP, port: 6443 }]
+{{- end }}
+
+{{- define "opspilot.from" -}}
+- from:
+    {{- range .pods }}
+    - podSelector: { matchLabels: { app: {{ . }} } }
+    {{- end }}
+  ports: [{{ range $i, $p := .ports }}{{ if $i }}, {{ end }}{ protocol: TCP, port: {{ $p }} }{{ end }}]
+{{- end }}
+
+{{- $obs := .Values.observability.enabled }}
+{{- $own := or .Values.selfhosted.gpu_enabled .Values.selfhosted.cpu_enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Every pod may ask the cluster's DNS for the address behind a name such as `redis`.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dns
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api
+spec:
+  podSelector: { matchLabels: { app: api } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # From the node, where the SSM tunnel ends, and from Prometheus. The AWS firewall lets nobody
+    # in from outside, and the node's address is not known in advance, so no sender is named.
+    - ports: [{ protocol: TCP, port: 8000 }]
+  egress:
+    {{- include "opspilot.pod" (dict "name" "litellm" "ports" (list 4000)) | nindent 4 }}
+    {{- include "opspilot.pod" (dict "name" "weaviate" "ports" (list 8080 50051)) | nindent 4 }}
+    {{- include "opspilot.pod" (dict "name" "mcp" "ports" (list 8001)) | nindent 4 }}
+    {{- include "opspilot.pod" (dict "name" "redis" "ports" (list 6379)) | nindent 4 }}
+    {{- include "opspilot.pod" (dict "label" "cnpg.io/cluster" "name" "db" "ports" (list 5432)) | nindent 4 }}
+    {{- if $obs }}
+    {{- include "opspilot.pod" (dict "name" "tempo" "ports" (list 4318)) | nindent 4 }}
+    {{- end }}
+    {{- include "opspilot.web" . | nindent 4 }}
+    # The server's AWS role, through the metadata address: it saves incidents to DynamoDB.
+    # LiteLLM is the only other pod with this rule, and only when Bedrock is on.
+    - to: [{ ipBlock: { cidr: 169.254.169.254/32 } }]
+      ports: [{ protocol: TCP, port: 80 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp
+spec:
+  podSelector: { matchLabels: { app: mcp } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    {{- include "opspilot.from" (dict "pods" (list "api") "ports" (list 8001)) | nindent 4 }}
+  egress:
+    {{- include "opspilot.pod" (dict "name" "weaviate" "ports" (list 8080 50051)) | nindent 4 }}
+    {{- if $obs }}
+    {{- include "opspilot.pod" (dict "name" "prometheus" "ports" (list 9090)) | nindent 4 }}
+    {{- end }}
+    {{- include "opspilot.kubeApi" . | nindent 4 }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: litellm
+spec:
+  podSelector: { matchLabels: { app: litellm } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    {{- include "opspilot.from" (dict "pods" (list "api" "litellm-keys") "ports" (list 4000)) | nindent 4 }}
+  egress:
+    {{- include "opspilot.pod" (dict "label" "cnpg.io/cluster" "name" "db" "ports" (list 5432)) | nindent 4 }}
+    {{- include "opspilot.pod" (dict "name" "redis" "ports" (list 6379)) | nindent 4 }}
+    {{- if $own }}
+    {{- include "opspilot.pod" (dict "label" "role" "name" "model-server" "ports" (list 8000)) | nindent 4 }}
+    {{- end }}
+    {{- include "opspilot.web" . | nindent 4 }}
+    {{- if .Values.bedrock.enabled }}
+    # The server's AWS role, through the metadata address, to call Claude on Bedrock when the
+    # Anthropic API fails. The role may only invoke that one model (infra/cluster, ADR-0016).
+    - to: [{ ipBlock: { cidr: 169.254.169.254/32 } }]
+      ports: [{ protocol: TCP, port: 80 }]
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: litellm-keys
+spec:
+  podSelector: { matchLabels: { app: litellm-keys } }
+  policyTypes: [Egress]
+  egress:
+    {{- include "opspilot.pod" (dict "name" "litellm" "ports" (list 4000)) | nindent 4 }}
+---
+# Redis and Weaviate answer their clients and call nobody themselves.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis
+spec:
+  podSelector: { matchLabels: { app: redis } }
+  policyTypes: [Ingress]
+  ingress:
+    {{- include "opspilot.from" (dict "pods" (list "api" "litellm") "ports" (list 6379)) | nindent 4 }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: weaviate
+spec:
+  podSelector: { matchLabels: { app: weaviate } }
+  policyTypes: [Ingress]
+  ingress:
+    {{- include "opspilot.from" (dict "pods" (list "api" "mcp" "ingest") "ports" (list 8080 50051)) | nindent 4 }}
+---
+# The ingest job downloads the embedding model, then writes the runbooks to Weaviate.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ingest
+spec:
+  podSelector: { matchLabels: { app: ingest } }
+  policyTypes: [Egress]
+  egress:
+    {{- include "opspilot.pod" (dict "name" "weaviate" "ports" (list 8080 50051)) | nindent 4 }}
+    {{- include "opspilot.web" . | nindent 4 }}
+---
+# PostgreSQL, run by the CloudNativePG operator. The operator lives in its own namespace and
+# watches the database through port 8000; the database pod reports back to the Kubernetes API.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: db
+spec:
+  podSelector: { matchLabels: { cnpg.io/cluster: db } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    {{- include "opspilot.from" (dict "pods" (list "api" "litellm") "ports" (list 5432)) | nindent 4 }}
+    - from: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: {{ .Values.cnpgNamespace }} } } }]
+      ports: [{ protocol: TCP, port: 8000 }, { protocol: TCP, port: 5432 }]
+  egress:
+    {{- include "opspilot.kubeApi" . | nindent 4 }}
+{{- if $obs }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: prometheus
+spec:
+  podSelector: { matchLabels: { app: prometheus } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    {{- include "opspilot.from" (dict "pods" (list "grafana" "mcp") "ports" (list 9090)) | nindent 4 }}
+    {{- if and $own .Values.selfhosted.kserve.enabled }}
+    # KEDA asks Prometheus how long the model's queue is.
+    - from: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: {{ .Values.selfhosted.kserve.kedaNamespace }} } } }]
+      ports: [{ protocol: TCP, port: 9090 }]
+    {{- end }}
+  egress:
+    {{- include "opspilot.pod" (dict "name" "api" "ports" (list 8000)) | nindent 4 }}
+    {{- if $own }}
+    {{- include "opspilot.pod" (dict "label" "role" "name" "model-server" "ports" (list 8000)) | nindent 4 }}
+    {{- end }}
+    {{- include "opspilot.kubeApi" . | nindent 4 }}
+    # The kubelet of each node, for the memory and CPU of every container
+    - to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [169.254.0.0/16] } }]
+      ports: [{ protocol: TCP, port: 10250 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tempo
+spec:
+  podSelector: { matchLabels: { app: tempo } }
+  policyTypes: [Ingress]
+  ingress:
+    {{- include "opspilot.from" (dict "pods" (list "api") "ports" (list 4318)) | nindent 4 }}
+    {{- include "opspilot.from" (dict "pods" (list "grafana") "ports" (list 3200)) | nindent 4 }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: grafana
+spec:
+  podSelector: { matchLabels: { app: grafana } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # From the node, where the SSM tunnel ends
+    - ports: [{ protocol: TCP, port: 3000 }]
+  egress:
+    {{- include "opspilot.pod" (dict "name" "prometheus" "ports" (list 9090)) | nindent 4 }}
+    {{- include "opspilot.pod" (dict "name" "tempo" "ports" (list 3200)) | nindent 4 }}
+    {{- include "opspilot.pod" (dict "name" "loki" "ports" (list 3100)) | nindent 4 }}
+---
+# Loki takes log lines from Alloy and questions from Grafana, and calls nobody.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: loki
+spec:
+  podSelector: { matchLabels: { app: loki } }
+  policyTypes: [Ingress]
+  ingress:
+    {{- include "opspilot.from" (dict "pods" (list "alloy" "grafana") "ports" (list 3100)) | nindent 4 }}
+---
+# Alloy reads the pods' output through the Kubernetes API and sends it to Loki.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: alloy
+spec:
+  podSelector: { matchLabels: { app: alloy } }
+  policyTypes: [Egress]
+  egress:
+    {{- include "opspilot.pod" (dict "name" "loki" "ports" (list 3100)) | nindent 4 }}
+    {{- include "opspilot.kubeApi" . | nindent 4 }}
+{{- end }}

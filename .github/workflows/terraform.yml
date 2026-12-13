@@ -1,0 +1,178 @@
+name: terraform
+# What would this change do to AWS? `plan` answers on every pull request, as a comment.
+# `apply` is started by hand, shows its plan, waits for approval, and applies exactly that plan.
+on:
+  pull_request:
+    paths: ["infra/**", ".github/workflows/terraform.yml"]
+  push:
+    branches: [main]
+    paths: ["infra/**", ".github/workflows/terraform.yml"]
+  workflow_dispatch:
+    inputs:
+      stack:
+        description: "base: what always exists. cluster: the server, billed by the hour"
+        type: choice
+        options: [cluster, base]
+      action:
+        description: "apply creates or changes, destroy removes (the server only)"
+        type: choice
+        options: [apply, destroy]
+permissions:
+  contents: read
+concurrency:
+  # A newer push replaces the plan of an older one. An apply is never interrupted.
+  group: terraform-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "0"
+  TERRAFORM_VERSION: "1.17.3"
+jobs:
+  plan:
+    # Dependabot's runs get no access to AWS, by GitHub's design.
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write       # to ask AWS for short-lived access (OIDC)
+      pull-requests: write  # to post the plan as a comment
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.stack) || '["base","cluster"]') }}
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+    env:
+      STACK: ${{ matrix.stack }}
+      ACTION: ${{ inputs.action || 'apply' }}
+      TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Is the access to AWS set up?
+        id: setup
+        env:
+          ROLE: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          HAS_EMAIL: ${{ secrets.ALERT_EMAIL != '' }}
+        run: |
+          if [ "$STACK" = base ] && [ "$ACTION" = destroy ]; then
+            echo "::error::The base holds the archive and the secrets. It is not destroyed from here."; exit 1
+          fi
+          if [ -n "$ROLE" ] && [ -n "$BUCKET" ] && [ "$HAS_EMAIL" = true ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          message="terraform plan did not run: set the variables AWS_PLAN_ROLE_ARN and TF_STATE_BUCKET and the secret ALERT_EMAIL (README, Terraform from GitHub)."
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then echo "::error::$message"; exit 1; fi
+          echo "::warning::$message"
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.setup.outputs.ready
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: eu-central-1
+      - if: steps.setup.outputs.ready
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - name: Plan
+        id: plan
+        if: steps.setup.outputs.ready
+        env:
+          BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          cd "infra/$STACK"
+          terraform init -no-color -backend-config="bucket=$BUCKET"
+          # -lock=false: a plan changes nothing, so it need not make others wait.
+          # -detailed-exitcode: 0 means nothing to change, 2 means there are changes, 1 is an error.
+          code=0
+          terraform plan -no-color -lock=false -detailed-exitcode -out=tfplan \
+            ${{ inputs.action == 'destroy' && '-destroy' || '' }} > /dev/null || code=$?
+          [ "$code" != 1 ] || exit 1
+          terraform show -no-color tfplan > "$RUNNER_TEMP/plan.txt"
+          [ "$code" = 2 ] && echo "changes=true" >> "$GITHUB_OUTPUT" || echo "changes=false" >> "$GITHUB_OUTPUT"
+      - name: Show the plan
+        if: always() && steps.setup.outputs.ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          OUTCOME: ${{ steps.plan.outcome }}
+          CHANGES: ${{ steps.plan.outputs.changes }}
+        run: |
+          marker="<!-- terraform-plan:$STACK -->"
+          if [ "$OUTCOME" != success ]; then title="plan failed, see the run"
+          elif [ "$CHANGES" = true ]; then title=$(grep -E '^(Plan:|Changes to Outputs)' "$RUNNER_TEMP/plan.txt" | head -1)
+          else title="no changes"; fi
+          {
+            echo "$marker"
+            echo "### Terraform \`infra/$STACK\`: $title"
+            echo
+            if [ -s "$RUNNER_TEMP/plan.txt" ]; then
+              echo "<details><summary>The whole plan</summary>"
+              echo
+              echo '```terraform'
+              # GitHub cuts a comment at 65536 characters.
+              head -c 60000 "$RUNNER_TEMP/plan.txt"
+              echo
+              echo '```'
+              echo "</details>"
+              echo
+            fi
+            echo "Commit ${GITHUB_SHA::7}, [run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Nothing was changed in AWS."
+          } > "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+          [ -n "$PR" ] || exit 0
+          # One comment per stack, rewritten on every push, so the pull request shows the latest plan only.
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
+            --jq "[.[] | select(.body | startswith(\"$marker\"))][0].id // empty")
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
+          fi
+      # The apply job gets this very file, so what is applied is what was shown.
+      - if: github.event_name == 'workflow_dispatch' && steps.plan.outputs.changes == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: tfplan
+          path: infra/${{ matrix.stack }}/tfplan
+          retention-days: 1
+          if-no-files-found: error
+
+  apply:
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.plan.outputs.changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The job waits here until a required reviewer of the Environment agrees.
+    # AWS gives the changing role only to a job that runs in this Environment.
+    environment: infra
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      STACK: ${{ inputs.stack }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: eu-central-1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: tfplan
+          path: infra/${{ inputs.stack }}
+      - name: Apply the plan that was shown
+        env:
+          BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          cd "infra/$STACK"
+          terraform init -no-color -backend-config="bucket=$BUCKET"
+          # If AWS changed since the plan was made, Terraform refuses the file as stale. Run it again then.
+          terraform apply -no-color tfplan
+          terraform output -no-color >> "$GITHUB_STEP_SUMMARY"

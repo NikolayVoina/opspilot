@@ -1,0 +1,17 @@
+# One process, traces kept on local disk for a day.
+server:
+  http_listen_port: 3200
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        http:
+          endpoint: 0.0.0.0:4318
+storage:
+  trace:
+    backend: local
+    local: { path: /var/tempo/traces }
+    wal: { path: /var/tempo/wal }
+compactor:
+  compaction:
+    block_retention: 24h

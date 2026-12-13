@@ -1,0 +1,62 @@
+#!/bin/bash
+# Runs once, when the server starts for the first time. Log: /var/log/cloud-init-output.log
+set -euo pipefail
+export HOME=/root PATH="$PATH:/usr/local/bin"
+
+curl -sfL --retry 5 https://get.k3s.io | \
+  INSTALL_K3S_VERSION="${k3s_version}" INSTALL_K3S_SKIP_SELINUX_RPM=true \
+  sh -s - --disable traefik --disable servicelb
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+until k3s kubectl get nodes 2>/dev/null | grep -q ' Ready'; do sleep 3; done
+
+cd /tmp
+archive="helm-${helm_version}-linux-amd64.tar.gz"
+curl -sfLO --retry 5 "https://get.helm.sh/$archive"
+curl -sfL --retry 5 "https://get.helm.sh/$archive.sha256sum" | sha256sum --check
+tar -xzf "$archive" linux-amd64/helm
+install linux-amd64/helm /usr/local/bin/helm
+
+helm upgrade --install cnpg cloudnative-pg --repo https://cloudnative-pg.github.io/charts \
+  --version "${cnpg_version}" --namespace cnpg-system --create-namespace --wait --timeout 10m
+helm upgrade --install external-secrets external-secrets --repo https://charts.external-secrets.io \
+  --version "${external_secrets_version}" --namespace external-secrets --create-namespace \
+  --wait --timeout 10m
+# Checks image signatures when a pod is created, in the namespaces that carry its label.
+helm upgrade --install policy-controller policy-controller --repo https://sigstore.github.io/helm-charts \
+  --version "${policy_controller_version}" --namespace cosign-system --create-namespace \
+  --wait --timeout 10m
+# An image that no policy names (Redis, Weaviate, LiteLLM) starts with a warning; the default is to refuse it.
+k3s kubectl create configmap config-policy-controller --namespace cosign-system \
+  --from-literal=no-match-policy=warn --dry-run=client -o yaml | k3s kubectl apply -f -
+%{ if kserve ~}
+# KServe runs our own model as an InferenceService; KEDA changes the number of its copies by the
+# length of the queue. cert-manager makes the certificates of KServe's admission webhooks.
+helm upgrade --install cert-manager oci://quay.io/jetstack/charts/cert-manager \
+  --version "${kserve_versions.cert_manager}" --namespace cert-manager --create-namespace \
+  --set crds.enabled=true --wait --timeout 10m
+helm upgrade --install keda keda --repo https://kedacore.github.io/charts \
+  --version "${kserve_versions.keda}" --namespace keda --create-namespace --wait --timeout 10m
+helm upgrade --install kserve-crd oci://ghcr.io/kserve/charts/kserve-crd \
+  --version "${kserve_versions.kserve}" --namespace kserve --create-namespace --wait --timeout 10m
+# Standard: plain Deployments, no Knative. No ingress: only LiteLLM calls the model, inside the cluster.
+helm upgrade --install kserve oci://ghcr.io/kserve/charts/kserve-resources \
+  --version "${kserve_versions.kserve}" --namespace kserve --wait --timeout 10m \
+  --set kserve.controller.deploymentMode=Standard \
+  --set kserve.controller.gateway.disableIngressCreation=true \
+  --set kserve.controller.gateway.disableIstioVirtualHost=true
+%{ endif ~}
+%{ if gitops ~}
+
+# GitOps: Argo CD runs in the cluster, reads the repository and makes the cluster match it.
+cat > /tmp/argocd-values.yaml <<'ARGOCD_VALUES'
+${argocd_values}
+ARGOCD_VALUES
+helm upgrade --install argocd argo-cd --repo https://argoproj.github.io/argo-helm \
+  --version "${argocd_version}" --namespace argocd --create-namespace \
+  --values /tmp/argocd-values.yaml --wait --timeout 10m
+cat > /tmp/argocd-manifests.yaml <<'ARGOCD_MANIFESTS'
+${argocd_manifests}
+ARGOCD_MANIFESTS
+k3s kubectl apply -f /tmp/argocd-manifests.yaml
+%{ endif ~}
+touch /var/lib/opspilot-ready

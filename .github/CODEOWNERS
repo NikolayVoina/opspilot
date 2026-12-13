@@ -1,0 +1,9 @@
+# Who must review a change. GitHub asks these people for a review when a pull request touches
+# a matching path; the last matching line wins.
+*                       @NikolayVoina
+
+# A mistake here costs money, opens access or lowers the quality bar, so they are named apart
+# even while the owner is the same person: add a second reviewer here first when the team grows.
+/infra/                 @NikolayVoina
+/.github/               @NikolayVoina
+/eval/thresholds.toml   @NikolayVoina

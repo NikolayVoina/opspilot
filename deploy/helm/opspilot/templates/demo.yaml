@@ -1,0 +1,109 @@
+{{- /*
+What the diagnostics agent may look at: one namespace, read only. With `cluster.demo`, that
+namespace holds four small services, three of them broken on purpose in the ways the runbooks cover.
+*/ -}}
+{{- $ns := .Values.cluster.namespace }}
+{{- if .Values.cluster.demo }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns }}
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mcp
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: opspilot-diagnostics
+  namespace: {{ $ns }}
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log, events]
+    verbs: [get, list, watch]
+  - apiGroups: [metrics.k8s.io]
+    resources: [pods]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: opspilot-diagnostics
+  namespace: {{ $ns }}
+subjects:
+  - kind: ServiceAccount
+    name: mcp
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: opspilot-diagnostics
+{{- if .Values.cluster.demo }}
+---
+# The demo services need no network at all.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nothing-in-or-out
+  namespace: {{ $ns }}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+{{- $demos := list
+  (dict "name" "payments-api" "memory" "64Mi" "script" "echo 'INFO starting payments-api 2.4.0'; test -n \"$DB_PASSWORD\" || { echo 'ERROR required environment variable DB_PASSWORD is not set'; echo 'FATAL exiting with code 1'; exit 1; }")
+  (dict "name" "report-worker" "memory" "128Mi" "script" "echo 'INFO building monthly report'; exec python -c \"import time\nrows = []\nwhile True:\n    rows.append(bytearray(16 * 2**20))\n    print(f'INFO loaded {len(rows) * 100000} rows into memory', flush=True)\n    time.sleep(3)\"")
+  (dict "name" "catalog-api" "memory" "64Mi" "script" "while true; do echo 'INFO GET /items 200'; sleep 30; done")
+}}
+{{- range $demos }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .name }}
+  namespace: {{ $ns }}
+  # Broken on purpose, so Argo CD must not count it into the health of OpsPilot.
+  annotations: { argocd.argoproj.io/ignore-healthcheck: "true" }
+spec:
+  selector: { matchLabels: { app: {{ .name }} } }
+  template:
+    metadata: { labels: { app: {{ .name }} } }
+    spec:
+      {{- include "opspilot.podSecurity" $ | nindent 6 }}
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: {{ .name }}
+          image: {{ include "opspilot.image" $ }}
+          {{- include "opspilot.containerSecurity" $ | nindent 10 }}
+          command: [sh, -c, {{ .script | quote }}]
+          resources:
+            requests: { cpu: 5m, memory: 16Mi }
+            limits: { cpu: 100m, memory: {{ .memory }} }
+{{- end }}
+---
+# A release that points at an image tag nobody pushed.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-web
+  namespace: {{ $ns }}
+  annotations: { argocd.argoproj.io/ignore-healthcheck: "true" }
+spec:
+  selector: { matchLabels: { app: checkout-web } }
+  template:
+    metadata: { labels: { app: checkout-web } }
+    spec:
+      {{- include "opspilot.podSecurity" . | nindent 6 }}
+      containers:
+        - name: checkout-web
+          image: docker.io/library/busybox:checkout-web-3.1.9
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          resources:
+            requests: { cpu: 5m, memory: 16Mi }
+            limits: { cpu: 100m, memory: 64Mi }
+{{- end }}

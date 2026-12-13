@@ -1,0 +1,76 @@
+name: wif-check
+# Proves keyless access to Claude before the eval moves to it. Run by hand, after the federation
+# rule is made in the Claude Console and its ids are saved as repository variables.
+#
+#   1. Shows what GitHub says about this run (the token's claims, never the token itself), so the
+#      rule's subject_prefix can be checked against the real `sub`.
+#   2. The Anthropic SDK trades the token for a short-lived one and asks Haiku one word.
+#   3. LiteLLM does the same trade itself, with no ANTHROPIC_API_KEY anywhere, while a small loop
+#      keeps the token file fresh; one call through the `fast` alias, then one more after the first
+#      Anthropic token would have expired, to prove the refresh.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write  # lets the job ask GitHub for a signed token about itself
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      AUDIENCE: https://api.anthropic.com
+      ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+      ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+      ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+      ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+      ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ github.workspace }}/.oidc/token
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Are the ids set?
+        run: |
+          for v in ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID ANTHROPIC_WORKSPACE_ID; do
+            [ -n "${!v}" ] || { echo "::error::Repository variable $v is not set"; exit 1; }
+          done
+      - name: Keep a fresh GitHub token in the file
+        # A GitHub token lives about 5 minutes and Anthropic takes each one only once, so a new one
+        # is written every 60 seconds for as long as the job runs.
+        run: |
+          mkdir -p "$(dirname "$ANTHROPIC_IDENTITY_TOKEN_FILE")"
+          scripts/oidc-refresh.sh &
+          for i in $(seq 1 20); do [ -s "$ANTHROPIC_IDENTITY_TOKEN_FILE" ] && break; sleep 1; done
+          [ -s "$ANTHROPIC_IDENTITY_TOKEN_FILE" ]
+      - name: What GitHub says about this run
+        run: python3 scripts/oidc-claims.py "$ANTHROPIC_IDENTITY_TOKEN_FILE" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The SDK trades the token and asks Haiku
+        run: |
+          uv run --no-project --with anthropic python - <<'PY'
+          import anthropic
+          reply = anthropic.Anthropic().messages.create(
+              model="claude-haiku-5-5", max_tokens=5,
+              messages=[{"role": "user", "content": "Say ok."}])
+          print("SDK:", reply.content[0].text)
+          PY
+      - name: LiteLLM trades the token itself
+        run: |
+          # No ANTHROPIC_API_KEY: a static key would win over federation.
+          docker compose -f docker-compose.yml -f .github/wif-compose.yml up -d litellm
+          curl -sf --retry 40 --retry-delay 3 --retry-all-errors localhost:4000/health/liveliness
+          ask() {
+            curl -sf localhost:4000/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+              -H 'content-type: application/json' \
+              -d '{"model":"fast","max_tokens":5,"messages":[{"role":"user","content":"Say ok."}]}' \
+              | python3 -c "import json,sys; print('LiteLLM:', json.load(sys.stdin)['choices'][0]['message']['content'])"
+          }
+          ask
+          # Past the first Anthropic token's life (at most 10 minutes here), so LiteLLM must trade again.
+          sleep 660
+          ask
+        env:
+          LITELLM_MASTER_KEY: sk-wif-check-only-on-this-runner
+          OIDC_DIR: ${{ github.workspace }}/.oidc
+      - if: failure()
+        env:
+          LITELLM_MASTER_KEY: sk-wif-check-only-on-this-runner
+          OIDC_DIR: ${{ github.workspace }}/.oidc
+        run: docker compose -f docker-compose.yml -f .github/wif-compose.yml logs --tail 80 litellm

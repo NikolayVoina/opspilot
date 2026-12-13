@@ -1,0 +1,32 @@
+# Settings for the Argo CD Helm chart (argo-cd from https://argoproj.github.io/argo-helm).
+# Small on purpose: one server with 8 GB, one user, one application.
+dex: { enabled: false }             # sign-in through other systems; there is one admin
+notifications: { enabled: false }   # messages to chats
+applicationSet: { replicas: 0 }     # makes many applications from a pattern; we have one
+configs:
+  params:
+    # The UI is reached through an SSM tunnel that already encrypts, so plain HTTP inside is enough.
+    server.insecure: true
+  cm:
+    # How often Argo CD asks GitHub whether main has moved.
+    timeout.reconciliation: 60s
+    timeout.reconciliation.jitter: 15s
+server:
+  service:
+    type: NodePort
+    nodePortHttp: 30808
+  resources:
+    requests: { cpu: 20m, memory: 96Mi }
+    limits: { memory: 256Mi }
+controller:
+  resources:
+    requests: { cpu: 50m, memory: 256Mi }
+    limits: { memory: 768Mi }
+repoServer:
+  resources:
+    requests: { cpu: 20m, memory: 128Mi }
+    limits: { memory: 512Mi }
+redis:
+  resources:
+    requests: { cpu: 10m, memory: 32Mi }
+    limits: { memory: 128Mi }

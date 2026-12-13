@@ -1,0 +1,140 @@
+# The stack on a laptop: the api, the model gateway, the vector database and what they need.
+# Langfuse is the cloud one (Hobby plan), so it is not started here.
+# Variables are listed one by one, so GITHUB_TOKEN and the rest of .env do not leak into containers.
+services:
+  litellm:
+    image: ghcr.io/berriai/litellm:v1.113.1@sha256:e66ca4822ce39747f4e27137370bc426d49432d5f0097ea23dfc4aafa4980aab
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    environment:
+      # Passed only when set. Left out, not empty, so LiteLLM can use keyless federation instead.
+      ANTHROPIC_API_KEY:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set it in .env}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:-sk-local-salt-only-for-a-laptop}
+      DATABASE_URL: postgresql://litellm:litellm@litellm-db:5432/litellm
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
+      LANGFUSE_TRACING_ENVIRONMENT: ${LANGFUSE_TRACING_ENVIRONMENT:-local}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-only-for-a-laptop}
+      # llama.cpp below by default. For vLLM on RunPod set both in .env (README, "vLLM on RunPod").
+      SELFHOSTED_BASE_URL: ${SELFHOSTED_BASE_URL:-http://selfhosted:8000/v1}
+      SELFHOSTED_API_KEY: ${SELFHOSTED_API_KEY:-none}
+      # Bedrock, the second provider. Optional: without AWS credentials the fallback skips to
+      # fast-backup. Short-lived ones from your AWS sign-in, never a stored access key:
+      # see "Bedrock on a laptop" in the README.
+      AWS_REGION: ${AWS_REGION:-eu-central-1}
+      AWS_ACCESS_KEY_ID:
+      AWS_SECRET_ACCESS_KEY:
+      AWS_SESSION_TOKEN:
+    depends_on: [redis, litellm-db]
+    volumes:
+      - ./litellm/config.yaml:/app/config.yaml:ro
+    ports:
+      - "127.0.0.1:4000:4000"
+
+  # Our own small model on the CPU. Only with: docker compose --profile selfhosted up
+  selfhosted:
+    profiles: [selfhosted]
+    image: ghcr.io/ggml-org/llama.cpp:server@sha256:1eef6a3a759a0c400eb31cd67ce1a2b881be9fb5f0e1d35368909d2f14fd3316
+    command: ["--hf-repo", "Qwen/Qwen2.5-1.5B-Instruct-GGUF", "--hf-file", "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+              "--alias", "selfhosted", "--host", "0.0.0.0", "--port", "8000", "--ctx-size", "8192"]
+    environment:
+      LLAMA_CACHE: /cache
+    volumes:
+      - selfhosted-cache:/cache
+    ports:
+      - "127.0.0.1:8002:8000"
+
+  # Virtual keys and their spend. On a laptop the data lives only as long as the container.
+  litellm-db:
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: litellm
+      POSTGRES_DB: litellm
+
+  # The shared cache. It writes nothing to disk: after a restart it is simply empty.
+  redis:
+    image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    # A password as on the server, so that the same LiteLLM config works in both places.
+    command: [redis-server, --save, "", --appendonly, "no", --maxmemory, 64mb, --maxmemory-policy, allkeys-lru,
+              --requirepass, "${REDIS_PASSWORD:-only-for-a-laptop}"]
+
+  weaviate:
+    image: semitechnologies/weaviate:1.41.3@sha256:e300d41faf1cff599b567b3120c658a5bb7edc7eef8334951316cafb2ae814c2
+    environment:
+      QUERY_DEFAULTS_LIMIT: "25"
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
+      PERSISTENCE_DATA_PATH: /var/lib/weaviate
+      DEFAULT_VECTORIZER_MODULE: none
+      CLUSTER_HOSTNAME: node1
+    volumes:
+      - weaviate-data:/var/lib/weaviate
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:50051:50051"
+
+  # The agents' tools. No port is open to the outside: only the api calls it.
+  mcp:
+    build: .
+    image: opspilot-api
+    command: ["python", "-m", "mcp_server.server"]
+    environment:
+      MCP_HOST: 0.0.0.0
+      WEAVIATE_URL: http://weaviate:8080
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+    depends_on: [weaviate]
+
+  # The image runs as an ordinary user (10001). A volume made by an older, root image belongs
+  # to root, so this one-shot container hands it over before the api starts.
+  api-data-owner:
+    build: .
+    image: opspilot-api
+    user: root
+    command: ["chown", "-R", "10001:10001", "/srv/data"]
+    volumes:
+      - api-data:/srv/data
+
+  api:
+    build: .
+    image: opspilot-api
+    command: ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+    environment:
+      LITELLM_BASE_URL: http://litellm:4000
+      # A virtual key when you made one with python -m app.llm_keys, else the master key.
+      LITELLM_API_KEY: ${LITELLM_API_KEY:-${LITELLM_MASTER_KEY:?set it in .env}}
+      LLM_MODEL: ${LLM_MODEL:-fast}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      WEAVIATE_URL: http://weaviate:8080
+      MCP_URL: http://mcp:8001/mcp
+      REDIS_URL: redis://:${REDIS_PASSWORD:-only-for-a-laptop}@redis:6379
+      PROMPT_SOURCE: ${PROMPT_SOURCE:-langfuse}
+      LLM_CALLS_PER_MINUTE: ${LLM_CALLS_PER_MINUTE:-30}
+      # Client keys: hashes made with python -m app.auth new <name>. Or OPSPILOT_AUTH=off on a laptop.
+      API_KEYS: ${API_KEYS:-}
+      OPSPILOT_AUTH: ${OPSPILOT_AUTH:-on}
+      # The address other agents reach this api at; the A2A Agent Card names it (app/a2a.py).
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8000}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
+      LANGFUSE_TRACING_ENVIRONMENT: ${LANGFUSE_TRACING_ENVIRONMENT:-local}
+      # The share of incident reports graded by the judge model; 0 is off.
+      ONLINE_EVAL_SAMPLE_RATE: ${ONLINE_EVAL_SAMPLE_RATE:-0}
+    volumes:
+      - api-data:/srv/data   # saved incidents; the audit trail of steps is in the logs (stdout)
+    depends_on:
+      litellm: { condition: service_started }
+      weaviate: { condition: service_started }
+      mcp: { condition: service_started }
+      redis: { condition: service_started }
+      api-data-owner: { condition: service_completed_successfully }
+    ports:
+      - "127.0.0.1:8000:8000"
+
+volumes:
+  selfhosted-cache:
+  weaviate-data:
+  api-data:

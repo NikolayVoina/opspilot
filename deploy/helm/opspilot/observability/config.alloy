@@ -1,0 +1,76 @@
+// Reads what every pod prints, through the Kubernetes API, and sends it to Loki.
+logging {
+	level  = "warn"
+	format = "json"
+}
+
+discovery.kubernetes "pods" {
+	role = "pod"
+
+	namespaces {
+		names = string.split(sys.env("LOG_NAMESPACES"), ",")
+	}
+}
+
+// Labels are the index of Loki, so only a few with few values: where the line came from.
+discovery.relabel "pods" {
+	targets = discovery.kubernetes.pods.targets
+
+	rule {
+		source_labels = ["__meta_kubernetes_namespace"]
+		target_label  = "namespace"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_label_app"]
+		target_label  = "app"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_name"]
+		target_label  = "pod"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_container_name"]
+		target_label  = "container"
+	}
+}
+
+loki.source.kubernetes "pods" {
+	targets    = discovery.relabel.pods.output
+	forward_to = [loki.process.json.receiver]
+}
+
+// Our own programs print JSON. Their level becomes a label. The ids have millions of values, so
+// they travel as structured metadata: searchable, but not part of the index.
+loki.process "json" {
+	forward_to = [loki.write.loki.receiver]
+
+	stage.json {
+		expressions = {
+			level       = "level",
+			trace_id    = "trace_id",
+			incident_id = "incident_id",
+		}
+	}
+
+	stage.labels {
+		values = {
+			level = "",
+		}
+	}
+
+	stage.structured_metadata {
+		values = {
+			trace_id    = "",
+			incident_id = "",
+		}
+	}
+}
+
+loki.write "loki" {
+	endpoint {
+		url = "http://loki:3100/loki/api/v1/push"
+	}
+}

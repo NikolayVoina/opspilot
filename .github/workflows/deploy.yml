@@ -1,0 +1,232 @@
+name: deploy
+# build: every change on main becomes one image and one chart, built once, signed, stored in ECR.
+# deploy: a person starts it; it builds nothing. It takes a finished build by its fingerprint
+# (digest), checks the signature, waits for approval, installs, and goes back if the result is unhealthy.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "mcp_server/**"
+      - "prompts/**"
+      - "runbooks/**"
+      - "fixtures/**"
+      - "migrations/**"
+      - "alembic.ini"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "Dockerfile"
+      - "deploy/helm/**"
+      - "litellm/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "A build to install, like g1a2b3c4 (see the build's summary). Empty: the newest commit on main"
+        type: string
+permissions:
+  contents: read
+env:
+  AWS_REGION: eu-central-1
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # short-lived access to AWS, and the identity cosign signs with
+    concurrency: build-${{ github.sha }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Which version?
+        id: version
+        env:
+          ASKED: ${{ inputs.version }}
+          ROLE: ${{ vars.AWS_BUILD_ROLE_ARN }}
+        run: |
+          if [ -n "$ASKED" ]; then
+            # An older build was asked for: nothing to build.
+            echo "version=$ASKED" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "version=g${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          if [ -n "$ROLE" ]; then echo "build=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          message="Nothing was built: the variable AWS_BUILD_ROLE_ARN is not set (README, From a commit to the server)."
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then echo "::error::$message"; exit 1; fi
+          echo "::warning::$message"
+      - if: steps.version.outputs.build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: steps.version.outputs.build
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_BUILD_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        if: steps.version.outputs.build
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+      - if: steps.version.outputs.build
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with: { version: v4.3.3 }
+      - name: Build once
+        id: build
+        if: steps.version.outputs.build
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          digest_of() {  # digest_of REPOSITORY TAG: empty if ECR has no such tag
+            aws ecr describe-images --repository-name "$1" --image-ids "imageTag=$2" \
+              --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true
+          }
+          # One commit, one image. If this commit is already in ECR (a re-run), it is not built again:
+          # a second build would give different bytes under the same name.
+          if [ -z "$(digest_of opspilot "$VERSION")" ]; then
+            docker build -t "$REGISTRY/opspilot:$VERSION" .
+            docker push "$REGISTRY/opspilot:$VERSION"
+          fi
+          if [ -z "$(digest_of charts/opspilot "0.1.0-$VERSION")" ]; then
+            mkdir -p deploy/helm/opspilot/files
+            cp litellm/config.yaml deploy/helm/opspilot/files/litellm.yaml
+            helm package deploy/helm/opspilot --version "0.1.0-$VERSION"
+            aws ecr get-login-password | helm registry login --username AWS --password-stdin "$REGISTRY"
+            helm push "opspilot-0.1.0-$VERSION.tgz" "oci://$REGISTRY/charts"
+          fi
+          image="$REGISTRY/opspilot@$(digest_of opspilot "$VERSION")"
+          chart="$REGISTRY/charts/opspilot@$(digest_of charts/opspilot "0.1.0-$VERSION")"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "chart=$chart" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Build \`$VERSION\`"
+            echo "| What | Digest |"
+            echo "| --- | --- |"
+            echo "| image | \`${image#*@}\` |"
+            echo "| chart | \`${chart#*@}\` |"
+            echo
+            echo "To install it: Actions, deploy, Run workflow, version \`$VERSION\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+      # Proves the image was built by this workflow from this repository, with no key to keep:
+      # cosign gets a short-lived certificate for the workflow's GitHub identity (keyless signing).
+      - if: steps.version.outputs.build
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - if: steps.version.outputs.build
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ steps.build.outputs.image }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+      - name: Sign the image and the chart, attach the SBOM
+        if: steps.version.outputs.build
+        env:
+          IMAGE: ${{ steps.build.outputs.image }}
+          CHART: ${{ steps.build.outputs.chart }}
+        run: |
+          ours=(--certificate-oidc-issuer https://token.actions.githubusercontent.com
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY"
+            --certificate-identity-regexp '/\.github/workflows/deploy\.yml@refs/heads/main$')
+          # On a re-run the signatures may exist already, and ECR does not let a stored tag change.
+          cosign verify "${ours[@]}" "$IMAGE" > /dev/null 2>&1 || cosign sign --yes "$IMAGE"
+          cosign verify "${ours[@]}" "$CHART" > /dev/null 2>&1 || cosign sign --yes "$CHART"
+          cosign verify-attestation "${ours[@]}" --type spdxjson "$IMAGE" > /dev/null 2>&1 ||
+            cosign attest --yes --type spdxjson --predicate sbom.spdx.json "$IMAGE"
+
+  deploy:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # The job waits here until a required reviewer of the Environment agrees.
+    # AWS gives the deploy role only to a job that runs in this Environment.
+    environment: production
+    permissions:
+      contents: write # only for GitOps mode: the promotion is a commit to main
+      id-token: write
+    concurrency: deploy
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Find the build and check who made it
+        id: find
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          [[ "$VERSION" =~ ^g[0-9a-f]{7}$ ]] || { echo "::error::'$VERSION' is not a version like g1a2b3c4."; exit 1; }
+          image=$(aws ecr describe-images --repository-name opspilot --image-ids "imageTag=$VERSION" \
+            --query 'imageDetails[0].imageDigest' --output text) || image=
+          chart=$(aws ecr describe-images --repository-name charts/opspilot --image-ids "imageTag=0.1.0-$VERSION" \
+            --query 'imageDetails[0].imageDigest' --output text) || chart=
+          if [ -z "$image" ] || [ -z "$chart" ]; then
+            echo "::error::There is no finished build $VERSION in ECR. Builds are kept for the last 10 or so versions."; exit 1
+          fi
+          # Only what this repository's deploy workflow built from main is installed.
+          for artifact in "opspilot@$image" "charts/opspilot@$chart"; do
+            cosign verify "$REGISTRY/$artifact" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+              --certificate-identity-regexp '/\.github/workflows/deploy\.yml@refs/heads/main$' > /dev/null
+          done
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "chart=$chart" >> "$GITHUB_OUTPUT"
+      # GitOps mode (the variable DEPLOY_MODE is `gitops`, and the server was made with gitops = true):
+      # the deploy is a commit. Argo CD on the server sees it and installs that digest.
+      - if: vars.DEPLOY_MODE == 'gitops'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Promote in Git
+        id: promote
+        if: vars.DEPLOY_MODE == 'gitops'
+        env:
+          IMAGE_DIGEST: ${{ steps.find.outputs.image }}
+        run: |
+          file=deploy/environments/server/values.yaml
+          sed -i "s|^imageDigest:.*|imageDigest: \"$IMAGE_DIGEST\"  # $VERSION|" "$file"
+          git diff --quiet && { echo "Git already says $VERSION."; exit 0; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Promote $VERSION to the server" -m "Approved in the Environment production, run $GITHUB_RUN_ID." "$file"
+          git push || { git pull --rebase && git push; }
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Install on the server, test, go back if it fails
+        env:
+          IMAGE_DIGEST: ${{ steps.find.outputs.image }}
+          CHART_DIGEST: ${{ steps.find.outputs.chart }}
+        run: |
+          server=$(aws ec2 describe-instances --query 'Reservations[].Instances[].InstanceId' --output text \
+            --filters Name=tag:project,Values=opspilot Name=instance-state-name,Values=running)
+          [ -n "$server" ] || { echo "::error::The server is not running."; exit 1; }
+          # The server has no open ports. SSM carries one fixed command to it: deploy/server/deploy.sh.
+          id=$(aws ssm send-command --document-name opspilot-deploy --instance-ids "$server" \
+            --parameters "ImageDigest=$IMAGE_DIGEST,ChartDigest=$CHART_DIGEST" --query Command.CommandId --output text)
+          status=Pending
+          for _ in $(seq 270); do
+            sleep 10
+            status=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$server" \
+              --query Status --output text 2>/dev/null || echo Pending)
+            case "$status" in Pending|InProgress|Delayed) ;; *) break ;; esac
+          done
+          aws ssm get-command-invocation --command-id "$id" --instance-id "$server" \
+            --query '[StandardOutputContent,StandardErrorContent]' --output text | tee output.txt
+          {
+            echo "### Deploy of \`$VERSION\`: $status"
+            echo '```'
+            grep -E '^(DEPLOY|smoke test)' output.txt || true
+            echo '```'
+            echo "image \`$IMAGE_DIGEST\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" = Success ]
+      # Helm mode went back on the server already. In GitOps mode going back is a commit too.
+      - name: Take the promotion back
+        if: failure() && steps.promote.outputs.commit
+        env:
+          COMMIT: ${{ steps.promote.outputs.commit }}
+        run: |
+          git pull --rebase
+          git revert --no-edit "$COMMIT"
+          git push
+          echo "The promotion of $VERSION was reverted. Argo CD puts the previous version back." >> "$GITHUB_STEP_SUMMARY"

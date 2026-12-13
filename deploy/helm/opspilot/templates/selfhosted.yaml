@@ -1,0 +1,192 @@
+{{- /*
+Our own model, behind the LiteLLM alias `selfhosted`. Two ways to run it, both off by default:
+
+  gpu_enabled: vLLM on a GPU node, the production way. Needs a node with an NVIDIA GPU and the
+               NVIDIA device plugin; our AWS account has no GPU quota yet.
+  cpu_enabled: llama.cpp with a small quantized model on the ordinary CPU. Slow, but it lets the
+               API-versus-own-model comparison run without a GPU.
+
+Both serve the same OpenAI-compatible API at http://selfhosted:8000/v1, so nothing else changes.
+
+Who looks after the pods is a third switch:
+
+  kserve.enabled: false  a plain Deployment with one copy.
+  kserve.enabled: true   a KServe InferenceService. KServe makes the Deployment itself and hands
+                         its size to KEDA, which adds copies when requests queue up and removes
+                         them when the queue is gone. Needs KServe and KEDA in the cluster
+                         (infra/cluster, variable `kserve`) and Prometheus from this chart.
+*/ -}}
+{{- define "opspilot.selfhostedPod" -}}
+{{- $s := .Values.selfhosted }}
+{{- /* KServe finds the model server by this container name. */ -}}
+{{- $name := ternary "kserve-container" (ternary "vllm" "llamacpp" $s.gpu_enabled) $s.kserve.enabled }}
+{{- if $s.gpu_enabled }}
+nodeSelector: {{ toYaml $s.vllm.nodeSelector | nindent 2 }}
+tolerations:
+  - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
+containers:
+  - name: {{ $name }}
+    image: {{ $s.vllm.image }}
+    {{- include "opspilot.containerSecurityWritable" . | nindent 4 }}
+    args:
+      - --model={{ $s.vllm.model }}
+      - --served-model-name=selfhosted
+      - --port=8000
+      - --max-model-len={{ $s.vllm.maxModelLen }}
+      - --gpu-memory-utilization={{ $s.vllm.gpuMemoryUtilization }}
+    ports: [{ containerPort: 8000, protocol: TCP }]
+    env:
+      - { name: HOME, value: /cache }
+      - { name: HF_HOME, value: /cache/huggingface }
+    # Loading the weights onto the GPU takes minutes.
+    startupProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 10, failureThreshold: 60 }
+    readinessProbe: { httpGet: { path: /health, port: 8000 } }
+    resources:
+      requests: { cpu: "2", memory: 12Gi, nvidia.com/gpu: 1 }
+      limits: { memory: 14Gi, nvidia.com/gpu: 1 }
+    volumeMounts:
+      - { name: cache, mountPath: /cache }
+      # PyTorch shares tensors between processes through /dev/shm.
+      - { name: shm, mountPath: /dev/shm }
+volumes:
+  - { name: cache, emptyDir: { sizeLimit: 30Gi } }
+  - { name: shm, emptyDir: { medium: Memory, sizeLimit: 2Gi } }
+{{- else }}
+containers:
+  - name: {{ $name }}
+    image: {{ $s.llamacpp.image }}
+    {{- include "opspilot.containerSecurityWritable" . | nindent 4 }}
+    args:
+      # llama.cpp reads a flag and its value as two words; it does not know `--flag=value`.
+      - --hf-repo
+      - {{ $s.llamacpp.modelRepo }}
+      - --hf-file
+      - {{ $s.llamacpp.modelFile }}
+      - --alias
+      - selfhosted
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --ctx-size
+      - {{ $s.llamacpp.ctxSize | quote }}
+      - --threads
+      - {{ $s.llamacpp.threads | quote }}
+      - --metrics   # /metrics for Prometheus: how many requests run and how many wait
+    ports: [{ containerPort: 8000, protocol: TCP }]
+    env:
+      - { name: HOME, value: /cache }
+      - { name: LLAMA_CACHE, value: /cache }
+    # The first start downloads the model, about 1 GB.
+    startupProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 10, failureThreshold: 60 }
+    readinessProbe: { httpGet: { path: /health, port: 8000 } }
+    resources:
+      requests: { cpu: 500m, memory: 1536Mi }
+      limits: { memory: 2Gi }
+    volumeMounts: [{ name: cache, mountPath: /cache }]
+volumes:
+  - { name: cache, emptyDir: { sizeLimit: 3Gi } }
+{{- end }}
+{{- end }}
+
+
+{{- $s := .Values.selfhosted }}
+{{- if or $s.gpu_enabled $s.cpu_enabled }}
+{{- if and $s.kserve.enabled (not .Values.observability.enabled) }}
+{{- fail "selfhosted.kserve.enabled needs observability.enabled: KEDA reads the queue length from Prometheus" }}
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: selfhosted
+spec:
+  selector: { role: model-server }
+  ports: [{ port: 8000 }]
+---
+# Only LiteLLM may call the model, Prometheus may read its metrics, and the model may only
+# download its weights.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: selfhosted
+spec:
+  podSelector: { matchLabels: { role: model-server } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: litellm } }
+        {{- if .Values.observability.enabled }}
+        - podSelector: { matchLabels: { app: prometheus } }
+        {{- end }}
+      ports: [{ protocol: TCP, port: 8000 }]
+  egress:
+    {{- include "opspilot.web" . | nindent 4 }}
+{{- if .Values.observability.enabled }}
+---
+# A service without an address of its own: its name resolves to every model pod, so Prometheus
+# can scrape each copy, not one at random.
+apiVersion: v1
+kind: Service
+metadata:
+  name: selfhosted-pods
+spec:
+  clusterIP: None
+  selector: { role: model-server }
+  ports: [{ port: 8000 }]
+{{- end }}
+---
+{{- if $s.kserve.enabled }}
+{{- $k := $s.kserve }}
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: selfhosted
+  annotations:
+    # Standard: plain Deployments and Services, no Knative. KEDA scaling works only in this mode.
+    serving.kserve.io/deploymentMode: Standard
+    serving.kserve.io/autoscalerClass: keda
+spec:
+  predictor:
+    # KServe sets the pod's `app` label itself, so everything finds the model pods by `role`.
+    labels: { role: model-server }
+    minReplicas: {{ $k.minReplicas }}
+    maxReplicas: {{ $k.maxReplicas }}
+    {{- if $s.gpu_enabled }}
+    # One GPU cannot hold the old and the new copy at once.
+    deploymentStrategy: { type: Recreate }
+    {{- end }}
+    autoScaling:
+      metrics:
+        - type: External
+          external:
+            metric:
+              backend: prometheus
+              serverAddress: http://prometheus.{{ .Release.Namespace }}:9090
+              # Requests that wait because every slot of the model is busy: the queue.
+              query: sum({{ ternary "vllm:num_requests_waiting" "llamacpp:requests_deferred" $s.gpu_enabled }}{job="selfhosted"})
+            target:
+              # KServe hands this number to KEDA as the trigger's threshold, and KEDA compares it
+              # with the queue per copy: one more copy for every `waitingPerReplica` waiting requests.
+              type: Value
+              value: {{ $k.waitingPerReplica | quote }}
+      behavior:
+        # A new copy loads the model for minutes, so do not take copies away at the first quiet moment.
+        scaleDown: { stabilizationWindowSeconds: 300 }
+    {{- include "opspilot.podSecurity" . | nindent 4 }}
+    {{- include "opspilot.selfhostedPod" . | nindent 4 }}
+{{- else }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: selfhosted
+spec:
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: selfhosted } }
+  template:
+    metadata:
+      labels: { app: selfhosted, role: model-server }
+    spec:
+      {{- include "opspilot.podSecurity" . | nindent 6 }}
+      {{- include "opspilot.selfhostedPod" . | nindent 6 }}
+{{- end }}
+{{- end }}

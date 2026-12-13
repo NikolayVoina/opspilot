@@ -1,0 +1,105 @@
+name: eval
+on:
+  # Every pull request gets this check, so it is never just missing. A change that cannot alter an
+  # answer passes at once and says so; any other is examined.
+  pull_request:
+  push:
+    branches: [main]
+    paths: ["prompts/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write  # lets the job ask GitHub for a signed token about itself
+concurrency:
+  group: eval-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # No Anthropic key: GitHub vouches for this run and Anthropic gives LiteLLM a token for minutes
+      # (workload identity federation). The ids are not secrets.
+      ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+      ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+      ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+      ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+      ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ github.workspace }}/.oidc/token
+      OIDC_DIR: ${{ github.workspace }}/.oidc
+      COMPOSE_FILE: docker-compose.yml:.github/wif-compose.yml
+      LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+      LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+      LANGFUSE_HOST: ${{ vars.LANGFUSE_HOST || 'https://cloud.langfuse.com' }}  # not a secret, or links to it are masked
+      LANGFUSE_TRACING_ENVIRONMENT: ci  # kept apart from production traces in Langfuse
+      LANGFUSE_RELEASE: ${{ github.sha }}
+      EVAL_RUN_NAME: ${{ github.event_name }}-${{ github.run_number }}
+      LLM_CALLS_PER_MINUTE: "120"
+      # Up to three runs, averaged; fewer when three would cost more than the cap.
+      EVAL_RUNS: "3"
+      EVAL_BUDGET_USD: "1.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 }
+      - name: Can this change alter an answer?
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # Code, prompts, runbooks, the gateway, the libraries and images, and this workflow.
+          shaping='^(app|eval|mcp_server|prompts|runbooks|litellm)/|^(uv\.lock|pyproject\.toml|docker-compose\.yml|Dockerfile|\.github/workflows/eval\.yml)$'
+          if git diff --name-only "$BASE...$HEAD" | grep -Eq "$shaping"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipped: this change touches nothing that shapes an answer." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Keep a fresh GitHub identity token
+        if: steps.scope.outputs.run == 'true'
+        env:
+          BRANCH: ${{ github.head_ref }}  # through the environment: a branch name is not trusted text
+        run: |
+          # GitHub gives this token only to runs it trusts; a pull request from a fork gets none.
+          # Runs started by Dependabot get none either, and a re-run keeps Dependabot's rights. A person
+          # starts the eval on the Dependabot branch by hand (Run workflow), and that run reports `gate`.
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "::error::GitHub gave this run no identity token, so it cannot reach Claude."
+            if [ "${{ github.actor }}" = "dependabot[bot]" ]; then
+              echo "::error::Dependabot runs get no identity token, and a re-run keeps Dependabot's rights. To check this update: Actions, eval, Run workflow, choose the branch $BRANCH."
+            fi
+            exit 1
+          fi
+          scripts/oidc-refresh.sh &
+          for i in $(seq 1 20); do [ -s "$ANTHROPIC_IDENTITY_TOKEN_FILE" ] && break; sleep 1; done
+          [ -s "$ANTHROPIC_IDENTITY_TOKEN_FILE" ]
+      - if: steps.scope.outputs.run == 'true'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - if: steps.scope.outputs.run == 'true'
+        run: uv sync --frozen
+      - name: Start Weaviate and LiteLLM
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          key="sk-$(openssl rand -hex 24)"
+          echo "::add-mask::$key"
+          echo "LITELLM_MASTER_KEY=$key" >> "$GITHUB_ENV"
+          LITELLM_MASTER_KEY="$key" docker compose up -d weaviate litellm
+          curl -sf --retry 40 --retry-delay 3 --retry-all-errors localhost:8080/v1/.well-known/ready
+          curl -sf --retry 40 --retry-delay 3 --retry-all-errors localhost:4000/health/liveliness
+      # The gate never sees the master key: it gets a virtual key that LiteLLM stops at 1 USD.
+      - name: Make the eval key
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          eval_key="sk-$(openssl rand -hex 24)"
+          echo "::add-mask::$eval_key"
+          LITELLM_KEY_EVAL="$eval_key" uv run python -m app.llm_keys eval
+          echo "LITELLM_API_KEY=$eval_key" >> "$GITHUB_ENV"
+      - if: steps.scope.outputs.run == 'true'
+        run: uv run python -m app.ingest
+      - if: steps.scope.outputs.run == 'true'
+        run: uv run python -m eval.gate
+      # A pull request only stages its prompts. They go live after the gate passes on main.
+      - name: Publish prompts to Langfuse
+        if: steps.scope.outputs.run == 'true' && env.LANGFUSE_SECRET_KEY && github.event_name != 'workflow_dispatch'
+        run: uv run python -m app.prompts ${{ github.event_name == 'push' && 'production' || 'staging' }}
+      - if: failure()
+        run: docker compose logs --tail 50

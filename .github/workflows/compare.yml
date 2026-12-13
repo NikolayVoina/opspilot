@@ -1,0 +1,89 @@
+name: compare
+# The API model against our own small model on the CPU (llama.cpp), on the same questions.
+# Runs when the comparison itself changes, or by hand. It pays only for the API model and the judge.
+on:
+  pull_request:
+    paths: ["eval/compare.py", ".github/workflows/compare.yml", "litellm/**"]
+  workflow_dispatch:
+    inputs:
+      questions: { description: "How many questions", default: "20" }
+permissions:
+  contents: read
+  id-token: write  # lets the job ask GitHub for a signed token about itself
+concurrency:
+  group: compare-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # No Anthropic key: GitHub vouches for this run and Anthropic gives LiteLLM a token for minutes
+      # (workload identity federation). The ids are not secrets.
+      ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+      ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+      ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+      ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+      ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ github.workspace }}/.oidc/token
+      OIDC_DIR: ${{ github.workspace }}/.oidc
+      COMPOSE_FILE: docker-compose.yml:.github/wif-compose.yml
+      COMPARE_QUESTIONS: ${{ inputs.questions || '20' }}
+      COMPARE_MODELS: fast,selfhosted
+      # The model runs on the CI runner, which costs us nothing extra. On AWS the same server
+      # with a GPU (g6.xlarge) would be about 1.01 USD an hour.
+      SELFHOSTED_USD_PER_HOUR: "0"
+      EVAL_BUDGET_USD: "1.0"
+    steps:
+      - name: Is the key set?
+        id: key
+        run: |
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then echo "set=true" >> "$GITHUB_OUTPUT"
+          else echo "::warning::GitHub gave this run no identity token, so the comparison did not run."; fi
+      - if: steps.key.outputs.set
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: steps.key.outputs.set
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - if: steps.key.outputs.set
+        run: uv sync --frozen
+      - name: Keep a fresh GitHub identity token
+        if: steps.key.outputs.set
+        run: |
+          # GitHub gives this token only to runs it trusts; a pull request from a fork gets none.
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "::error::GitHub gave this run no identity token, so it cannot reach Claude."
+            exit 1
+          fi
+          scripts/oidc-refresh.sh &
+          for i in $(seq 1 20); do [ -s "$ANTHROPIC_IDENTITY_TOKEN_FILE" ] && break; sleep 1; done
+          [ -s "$ANTHROPIC_IDENTITY_TOKEN_FILE" ]
+      - name: Make room on the disk
+        if: steps.key.outputs.set
+        # The runner comes about 80% full. With the model and the images on top, Weaviate passes
+        # its 90% line and turns read-only. These SDKs are not used here.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Start Weaviate, LiteLLM and our own model
+        if: steps.key.outputs.set
+        run: |
+          key="sk-$(openssl rand -hex 24)"
+          echo "::add-mask::$key"
+          echo "LITELLM_MASTER_KEY=$key" >> "$GITHUB_ENV"
+          LITELLM_MASTER_KEY="$key" docker compose --profile selfhosted up -d weaviate litellm selfhosted
+          curl -sf --retry 40 --retry-delay 3 --retry-all-errors localhost:8080/v1/.well-known/ready
+          curl -sf --retry 40 --retry-delay 3 --retry-all-errors localhost:4000/health/liveliness
+          # The first start downloads the model, about 1 GB.
+          curl -sf --retry 120 --retry-delay 5 --retry-all-errors localhost:8002/health
+      - name: Make the eval key
+        if: steps.key.outputs.set
+        run: |
+          eval_key="sk-$(openssl rand -hex 24)"
+          echo "::add-mask::$eval_key"
+          LITELLM_KEY_EVAL="$eval_key" uv run python -m app.llm_keys eval
+          echo "LITELLM_API_KEY=$eval_key" >> "$GITHUB_ENV"
+      - if: steps.key.outputs.set
+        run: uv run python -m app.ingest
+      - if: steps.key.outputs.set
+        run: uv run python -m eval.compare
+      - if: failure()
+        run: docker compose --profile selfhosted logs --tail 50

@@ -1,0 +1,39 @@
+# Weekly pull requests that update dependencies, actions and images, pins included.
+# cooldown: a release must be a few days old first. Most poisoned releases, such as the
+# trivy-action and LiteLLM ones of March 2026, were found and pulled within days.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { actions: { patterns: ["*"] } }
+  - package-ecosystem: uv
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      python:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    # Versions our other libraries do not allow yet; asking for them only fails the update job.
+    # Take a line out when the library named lifts its limit.
+    ignore:
+      - { dependency-name: numpy, versions: [">=2.5"] }   # presidio-analyzer wants numpy < 2.5
+      - { dependency-name: httpx, versions: [">=0.29"] }  # weaviate-client wants httpx < 0.29
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    # ghcr.io gives no release date, so the cooldown cannot apply: Renovate updates these.
+    ignore: [{ dependency-name: "berriai/litellm" }, { dependency-name: "astral-sh/uv" }]
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    # ghcr.io gives no release date, so the cooldown cannot apply: Renovate updates these.
+    ignore: [{ dependency-name: "berriai/litellm" }, { dependency-name: "astral-sh/uv" }]
+  - package-ecosystem: terraform
+    directories: [/infra/base, /infra/cluster]
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }

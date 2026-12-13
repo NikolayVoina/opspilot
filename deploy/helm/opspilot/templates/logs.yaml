@@ -1,0 +1,137 @@
+{{- /*
+Logs: Alloy reads what the pods print and sends it to Loki, which keeps a week on its own disk.
+Memory limits: 384 + 320 MiB. Their settings are in the chart's observability/ folder.
+*/ -}}
+{{- if .Values.observability.enabled }}
+{{- $o := .Values.observability }}
+{{- $namespaces := list .Release.Namespace .Values.cluster.namespace | uniq }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logs
+data:
+  {{- range $file := list "loki.yaml" "config.alloy" }}
+  {{ $file }}: |
+    {{- $.Files.Get (printf "observability/%s" $file) | nindent 4 }}
+  {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: loki
+spec:
+  selector: { app: loki }
+  ports: [{ port: 3100 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: loki
+spec:
+  serviceName: loki
+  selector: { matchLabels: { app: loki } }
+  template:
+    metadata:
+      labels: { app: loki }
+      annotations:
+        config: {{ .Files.Get "observability/loki.yaml" | sha256sum }}
+    spec:
+      {{- include "opspilot.podSecurity" . | nindent 6 }}
+      containers:
+        - name: loki
+          image: {{ $o.lokiImage }}
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          args: [-config.file=/etc/loki/loki.yaml]
+          env:
+            # Go frees memory before the limit below would get the pod killed.
+            - { name: GOMEMLIMIT, value: 320MiB }
+          {{- include "opspilot.httpProbes" (dict "path" "/ready" "port" 3100) | nindent 10 }}
+          resources:
+            requests: { cpu: 20m, memory: 128Mi }
+            limits: { memory: 384Mi }
+          volumeMounts:
+            - { name: data, mountPath: /loki }
+            - { name: config, mountPath: /etc/loki/loki.yaml, subPath: loki.yaml }
+      volumes:
+        - name: config
+          configMap: { name: logs }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 2Gi } }
+---
+# Alloy asks the Kubernetes API for the pods' output, so it needs no access to the server's disk.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: alloy
+{{- range $namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: opspilot-logs
+  namespace: {{ . }}
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: opspilot-logs
+  namespace: {{ . }}
+subjects:
+  - kind: ServiceAccount
+    name: alloy
+    namespace: {{ $.Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: opspilot-logs
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alloy
+spec:
+  # Two copies would send every line twice.
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: alloy } }
+  template:
+    metadata:
+      labels: { app: alloy }
+      annotations:
+        config: {{ .Files.Get "observability/config.alloy" | sha256sum }}
+    spec:
+      {{- include "opspilot.podSecurityWithToken" . | nindent 6 }}
+      serviceAccountName: alloy
+      containers:
+        - name: alloy
+          image: {{ $o.alloyImage }}
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          args:
+            - run
+            - /etc/alloy/config.alloy
+            - --storage.path=/var/lib/alloy
+            - --server.http.listen-addr=0.0.0.0:12345
+            - --disable-reporting
+          env:
+            - { name: LOG_NAMESPACES, value: {{ join "," $namespaces | quote }} }
+            - { name: GOMEMLIMIT, value: 256MiB }
+          {{- include "opspilot.httpProbes" (dict "path" "/-/ready" "port" 12345) | nindent 10 }}
+          resources:
+            requests: { cpu: 20m, memory: 128Mi }
+            limits: { memory: 320Mi }
+          volumeMounts:
+            # Where it remembers how far it has read
+            - { name: data, mountPath: /var/lib/alloy }
+            - { name: config, mountPath: /etc/alloy/config.alloy, subPath: config.alloy }
+      volumes:
+        - { name: data, emptyDir: { sizeLimit: 100Mi } }
+        - name: config
+          configMap: { name: logs }
+{{- end }}

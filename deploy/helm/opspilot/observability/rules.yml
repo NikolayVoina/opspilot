@@ -1,0 +1,66 @@
+# SLO: 99% of /v1/ask and /v1/incident requests succeed, over 7 days. Alerts follow the multi-window,
+# multi-burn-rate method of the Google SRE workbook: page when the error budget would be gone in
+# about 12 hours, open a ticket when in about 1.2 days.
+groups:
+  - name: opspilot-sli
+    rules:
+      - record: opspilot:request_errors:ratio_rate5m
+        expr: >-
+          sum(rate(http_server_request_duration_seconds_count{route=~"/v1/ask|/v1/incident",status=~"5.."}[5m]))
+          / sum(rate(http_server_request_duration_seconds_count{route=~"/v1/ask|/v1/incident"}[5m]))
+      - record: opspilot:request_errors:ratio_rate30m
+        expr: >-
+          sum(rate(http_server_request_duration_seconds_count{route=~"/v1/ask|/v1/incident",status=~"5.."}[30m]))
+          / sum(rate(http_server_request_duration_seconds_count{route=~"/v1/ask|/v1/incident"}[30m]))
+      - record: opspilot:request_errors:ratio_rate1h
+        expr: >-
+          sum(rate(http_server_request_duration_seconds_count{route=~"/v1/ask|/v1/incident",status=~"5.."}[1h]))
+          / sum(rate(http_server_request_duration_seconds_count{route=~"/v1/ask|/v1/incident"}[1h]))
+      - record: opspilot:request_errors:ratio_rate6h
+        expr: >-
+          sum(rate(http_server_request_duration_seconds_count{route=~"/v1/ask|/v1/incident",status=~"5.."}[6h]))
+          / sum(rate(http_server_request_duration_seconds_count{route=~"/v1/ask|/v1/incident"}[6h]))
+      - record: opspilot:request_duration:p95_15m
+        expr: >-
+          histogram_quantile(0.95, sum by (route, le)
+          (rate(http_server_request_duration_seconds_bucket{route=~"/v1/ask|/v1/incident"}[15m])))
+  - name: opspilot-alerts
+    rules:
+      - alert: ErrorBudgetFastBurn
+        expr: >-
+          opspilot:request_errors:ratio_rate1h > 14.4 * 0.01
+          and opspilot:request_errors:ratio_rate5m > 14.4 * 0.01
+        labels: { severity: page }
+        annotations:
+          summary: More than 14% of answers fail; at this rate the week's error budget lasts 12 hours.
+      - alert: ErrorBudgetSlowBurn
+        expr: >-
+          opspilot:request_errors:ratio_rate6h > 6 * 0.01
+          and opspilot:request_errors:ratio_rate30m > 6 * 0.01
+        labels: { severity: ticket }
+        annotations:
+          summary: More than 6% of answers fail; at this rate the week's error budget lasts 28 hours.
+      - alert: AnswersSlow
+        expr: >-
+          opspilot:request_duration:p95_15m{route="/v1/ask"} > 10
+          or opspilot:request_duration:p95_15m{route="/v1/incident"} > 60
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: "The slowest 5% of {{ $labels.route }} answers take longer than the target."
+      - alert: ApiDown
+        expr: up{job="api"} == 0
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: Prometheus cannot reach the api.
+      - alert: LlmSpendHigh
+        expr: increase(opspilot_llm_cost_usd_total[1h]) > 1
+        labels: { severity: ticket }
+        annotations:
+          summary: Model calls cost more than 1 USD in the last hour.
+      - alert: ContainerOOMKilled
+        expr: increase(container_oom_events_total{container!=""}[10m]) > 0
+        labels: { severity: info }
+        annotations:
+          summary: "{{ $labels.namespace }}/{{ $labels.pod }} ran out of memory."

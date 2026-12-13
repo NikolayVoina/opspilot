@@ -1,0 +1,22 @@
+{
+  "payments-api-7c9d": {
+    "status": {"namespace": "prod", "phase": "Running", "ready": false, "restarts": 14, "state": "CrashLoopBackOff", "last_exit_code": 1, "last_reason": "Error", "events": ["Back-off restarting failed container"]},
+    "logs": ["INFO starting payments-api 2.4.0", "ERROR required environment variable DB_PASSWORD is not set", "FATAL exiting with code 1"],
+    "metrics": {"memory_mib": [40, 41, 40, 42], "memory_limit_mib": [512], "cpu_millicores": [12, 10, 11, 12]}
+  },
+  "report-worker-5f6b": {
+    "status": {"namespace": "prod", "phase": "Running", "ready": true, "restarts": 6, "state": "Running", "last_exit_code": 137, "last_reason": "OOMKilled", "events": ["Container report-worker was OOM killed"]},
+    "logs": ["INFO building monthly report", "INFO loaded 1200000 rows into memory"],
+    "metrics": {"memory_mib": [120, 230, 350, 470, 511], "memory_limit_mib": [512], "cpu_millicores": [300, 420, 510, 640]}
+  },
+  "checkout-web-6d4f": {
+    "status": {"namespace": "prod", "phase": "Pending", "ready": false, "restarts": 0, "state": "ImagePullBackOff", "last_exit_code": null, "last_reason": null, "events": ["Failed to pull image checkout-web:3.1.9: manifest unknown"]},
+    "logs": [],
+    "metrics": {"memory_mib": [], "memory_limit_mib": [256], "cpu_millicores": []}
+  },
+  "catalog-api-84c7": {
+    "status": {"namespace": "prod", "phase": "Running", "ready": true, "restarts": 0, "state": "Running", "last_exit_code": null, "last_reason": null, "events": []},
+    "logs": ["INFO GET /items 200"],
+    "metrics": {"memory_mib": [180, 182, 181, 183], "memory_limit_mib": [512], "cpu_millicores": [90, 95, 92, 91]}
+  }
+}

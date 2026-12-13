@@ -1,0 +1,5 @@
+image: ""
+# What the stub api serves. Anything but `readyz` makes the smoke test fail while the pod is ready.
+serves: readyz
+# The port on the node. The Argo CD test moves it, because there the real api has 30800.
+nodePort: 30800

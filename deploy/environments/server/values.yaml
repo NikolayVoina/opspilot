@@ -1,0 +1,4 @@
+# The version that runs on the server when Argo CD is on (GitOps mode).
+# Do not edit by hand: the deploy workflow writes the digest here, after approval, as a commit.
+# To go back, run the deploy with an older version, or revert that commit.
+imageDigest: ""

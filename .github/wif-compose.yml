@@ -1,0 +1,14 @@
+# Added on top of docker-compose.yml in CI: LiteLLM trades GitHub's identity token for a
+# short-lived Anthropic one (workload identity federation), so no Anthropic key is stored anywhere.
+services:
+  litellm:
+    environment:
+      ANTHROPIC_FEDERATION_RULE_ID: ${ANTHROPIC_FEDERATION_RULE_ID:?}
+      ANTHROPIC_ORGANIZATION_ID: ${ANTHROPIC_ORGANIZATION_ID:?}
+      ANTHROPIC_SERVICE_ACCOUNT_ID: ${ANTHROPIC_SERVICE_ACCOUNT_ID:?}
+      ANTHROPIC_FEDERATION_WORKSPACE_ID: ${ANTHROPIC_WORKSPACE_ID:?}
+      ANTHROPIC_IDENTITY_TOKEN_FILE: /var/run/secrets/oidc/token
+    volumes:
+      # The directory, not the file: the refresher swaps the file, which a file mount would not see.
+      # LiteLLM reads identity token files only under /var/run/secrets or /run/secrets.
+      - ${OIDC_DIR:?}:/var/run/secrets/oidc:ro

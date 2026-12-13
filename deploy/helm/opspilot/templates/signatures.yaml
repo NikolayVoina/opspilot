@@ -1,0 +1,30 @@
+{{- /*
+Checks the signature of our image at the moment a pod is created (an admission check), with the
+Sigstore policy-controller. The deploy signs the image with cosign, keyless: the signature says
+which GitHub workflow built it. Here the cluster refuses, or in `warn` mode only reports, an
+image of ours that the deploy workflow on main did not sign: one pushed to the registry by hand,
+by another workflow, or swapped later.
+
+It covers only our own image. Images of other projects (Redis, Weaviate, LiteLLM) are pinned by
+digest instead; the controller lets them in with a warning (`no-match-policy: warn`).
+*/ -}}
+{{- if .Values.signatures.enabled }}
+apiVersion: policy.sigstore.dev/v1beta1
+kind: ClusterImagePolicy
+metadata:
+  name: opspilot-signed-by-deploy
+spec:
+  mode: {{ .Values.signatures.mode }}
+  images:
+    # Every tag and digest of the repository that the pods' image comes from
+    - glob: {{ printf "%s**" (regexReplaceAll "[:@][^/]*$" (include "opspilot.image" .) "") | quote }}
+  authorities:
+    - name: github-deploy-workflow
+      keyless:
+        url: https://fulcio.sigstore.dev
+        identities:
+          - issuer: {{ .Values.signatures.issuer }}
+            subject: {{ .Values.signatures.subject }}
+      ctlog:
+        url: https://rekor.sigstore.dev
+{{- end }}

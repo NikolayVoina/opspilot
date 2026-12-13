@@ -1,0 +1,217 @@
+{{- /*
+Prometheus, Tempo and Grafana, one small copy each. Memory limits: 512 + 256 + 256 MiB.
+Their settings and the dashboard are in the chart's observability/ folder.
+*/ -}}
+{{- if .Values.observability.enabled }}
+{{- $o := .Values.observability }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: observability
+data:
+  {{- range $file := list "prometheus.yml" "rules.yml" "tempo.yaml" "grafana-datasources.yaml" "grafana-dashboards.yaml" "opspilot-dashboard.json" }}
+  {{ $file }}: |
+    {{- $.Files.Get (printf "observability/%s" $file) | nindent 4 }}
+  {{- end }}
+---
+# Scrape jobs that exist only when something is switched on. Prometheus reads every file here.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-extra
+data:
+  {{- if or .Values.selfhosted.gpu_enabled .Values.selfhosted.cpu_enabled }}
+  selfhosted.yml: |
+    scrape_configs:
+      # Every copy of our own model: running and waiting requests, tokens, time to first token.
+      - job_name: selfhosted
+        dns_sd_configs: [{ names: [selfhosted-pods], type: A, port: 8000 }]
+  {{- else }}
+  none.yml: |
+    scrape_configs: []
+  {{- end }}
+---
+# Prometheus reads container memory and CPU from the kubelet of each node.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: opspilot-prometheus
+rules:
+  - apiGroups: [""]
+    resources: [nodes, nodes/metrics]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: opspilot-prometheus
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: opspilot-prometheus
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+spec:
+  selector: { app: prometheus }
+  ports: [{ port: 9090 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: prometheus
+spec:
+  serviceName: prometheus
+  selector: { matchLabels: { app: prometheus } }
+  template:
+    metadata:
+      labels: { app: prometheus }
+      annotations:
+        # A new value restarts Prometheus, which reads its settings only when it starts.
+        config: {{ printf "%s%s%v%v" (.Files.Get "observability/prometheus.yml") (.Files.Get "observability/rules.yml") .Values.selfhosted.gpu_enabled .Values.selfhosted.cpu_enabled | sha256sum }}
+    spec:
+      {{- include "opspilot.podSecurityWithToken" . | nindent 6 }}
+      serviceAccountName: prometheus
+      containers:
+        - name: prometheus
+          image: {{ $o.prometheusImage }}
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=7d
+            - --storage.tsdb.retention.size=1500MB
+            # Keeps the trace id of sample requests, so Grafana can open their traces.
+            - --enable-feature=exemplar-storage
+          {{- include "opspilot.httpProbes" (dict "path" "/-/healthy" "ready" "/-/ready" "port" 9090) | nindent 10 }}
+          resources:
+            requests: { cpu: 50m, memory: 256Mi }
+            limits: { memory: 512Mi }
+          volumeMounts:
+            - { name: data, mountPath: /prometheus }
+            - { name: config, mountPath: /etc/prometheus/prometheus.yml, subPath: prometheus.yml }
+            - { name: config, mountPath: /etc/prometheus/rules.yml, subPath: rules.yml }
+            - { name: extra, mountPath: /etc/prometheus/extra }
+      volumes:
+        - name: extra
+          configMap: { name: prometheus-extra }
+        - name: config
+          configMap: { name: observability }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 2Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tempo
+spec:
+  selector: { app: tempo }
+  ports:
+    - { name: http, port: 3200 }
+    - { name: otlp, port: 4318 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tempo
+spec:
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: tempo } }
+  template:
+    metadata:
+      labels: { app: tempo }
+      annotations:
+        config: {{ .Files.Get "observability/tempo.yaml" | sha256sum }}
+    spec:
+      {{- include "opspilot.podSecurity" . | nindent 6 }}
+      containers:
+        - name: tempo
+          image: {{ $o.tempoImage }}
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          args: [-config.file=/etc/tempo/tempo.yaml]
+          {{- include "opspilot.httpProbes" (dict "path" "/ready" "port" 3200) | nindent 10 }}
+          resources:
+            requests: { cpu: 20m, memory: 128Mi }
+            limits: { memory: 256Mi }
+          volumeMounts:
+            - { name: data, mountPath: /var/tempo }
+            - { name: config, mountPath: /etc/tempo/tempo.yaml, subPath: tempo.yaml }
+      volumes:
+        - { name: data, emptyDir: { sizeLimit: 1Gi } }
+        - name: config
+          configMap: { name: observability }
+---
+# The admin password is made once, then kept across upgrades.
+{{- $secret := lookup "v1" "Secret" .Release.Namespace "grafana" }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: grafana
+type: Opaque
+data:
+  password: {{ if $secret }}{{ index $secret.data "password" }}{{ else }}{{ randAlphaNum 24 | b64enc }}{{ end }}
+---
+# NodePort, so that an SSM tunnel can reach it. The firewall lets nobody in from outside.
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+spec:
+  type: NodePort
+  selector: { app: grafana }
+  ports: [{ port: 3000, nodePort: 30300 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+spec:
+  selector: { matchLabels: { app: grafana } }
+  template:
+    metadata:
+      labels: { app: grafana }
+      annotations:
+        config: {{ printf "%s%s%s" (.Files.Get "observability/grafana-datasources.yaml") (.Files.Get "observability/grafana-dashboards.yaml") (.Files.Get "observability/opspilot-dashboard.json") | sha256sum }}
+    spec:
+      {{- include "opspilot.podSecurity" . | nindent 6 }}
+      containers:
+        - name: grafana
+          image: {{ $o.grafanaImage }}
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          env:
+            - { name: GF_SECURITY_ADMIN_USER, value: admin }
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: grafana, key: password } }
+            - { name: GF_ANALYTICS_REPORTING_ENABLED, value: "false" }
+            - { name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false" }
+            - { name: GF_PATHS_DATA, value: /var/lib/grafana }
+          {{- include "opspilot.httpProbes" (dict "path" "/api/health" "port" 3000) | nindent 10 }}
+          resources:
+            requests: { cpu: 20m, memory: 128Mi }
+            limits: { memory: 256Mi }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/grafana }
+            - { name: tmp, mountPath: /tmp }   # its plugins unpack themselves here
+            - { name: config, mountPath: /etc/grafana/provisioning/datasources/opspilot.yaml, subPath: grafana-datasources.yaml }
+            - { name: config, mountPath: /etc/grafana/provisioning/dashboards/opspilot.yaml, subPath: grafana-dashboards.yaml }
+            - { name: config, mountPath: /etc/grafana/dashboards/opspilot.json, subPath: opspilot-dashboard.json }
+      volumes:
+        - { name: data, emptyDir: {} }
+        - { name: tmp, emptyDir: { sizeLimit: 1Gi } }
+        - name: config
+          configMap: { name: observability }
+{{- end }}

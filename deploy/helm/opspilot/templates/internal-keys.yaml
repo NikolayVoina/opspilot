@@ -1,0 +1,15 @@
+{{- /*
+Passwords that only the pods themselves need: Redis, and the two keys of Weaviate. Nobody types
+or sees them. They are made at random on the first install and kept across upgrades, like the
+LiteLLM virtual keys: a new value on every upgrade would lock the running pods out.
+*/ -}}
+{{- $have := lookup "v1" "Secret" .Release.Namespace "internal-keys" }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: internal-keys
+type: Opaque
+data:
+  {{- range $name := list "redis" "weaviate-read" "weaviate-write" }}
+  {{ $name }}: {{ if and $have (hasKey $have.data $name) }}{{ index $have.data $name }}{{ else }}{{ randAlphaNum 40 | b64enc }}{{ end }}
+  {{- end }}

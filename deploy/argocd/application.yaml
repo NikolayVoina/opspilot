@@ -1,0 +1,48 @@
+# What Argo CD keeps the cluster equal to: the chart in this repository, as it is on main.
+# The three places marked with a dollar sign are filled in by Terraform on the server and by the test in CI.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: opspilot
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: ${repo_url}
+    targetRevision: ${revision}
+    path: deploy/helm/opspilot
+    helm:
+      releaseName: opspilot
+      # Which image runs is a line in Git. The deploy workflow changes it with a commit.
+      valueFiles: [/deploy/environments/server/values.yaml]
+      parameters:
+        - { name: imageRepository, value: "${image_repository}" }
+      # The chart needs the LiteLLM config, which lives outside the chart folder.
+      fileParameters:
+        - { name: litellmConfig, path: /litellm/config.yaml }
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: opspilot
+  syncPolicy:
+    automated:
+      prune: true     # what is deleted from Git is deleted from the cluster
+      selfHeal: true  # what somebody changes by hand in the cluster is changed back
+    syncOptions: [CreateNamespace=true, RespectIgnoreDifferences=true]
+    # Labels of the namespace that Argo CD creates. Pod Security `restricted` refuses a pod that
+    # asks for more than an ordinary program needs; the second label hands the pods to the
+    # signature check, where the policy-controller is installed.
+    managedNamespaceMetadata:
+      labels:
+        pod-security.kubernetes.io/enforce: restricted
+        pod-security.kubernetes.io/enforce-version: latest
+        policy.sigstore.dev/include: "true"
+    retry:
+      limit: 5
+      backoff: { duration: 30s, factor: 2, maxDuration: 5m }
+  # These secrets are made at random by the chart on the first install and must then stay.
+  # Argo CD renders the chart without looking into the cluster, so it would make new ones every time.
+  ignoreDifferences:
+    - { kind: Secret, name: litellm-keys, jsonPointers: [/data] }
+    - { kind: Secret, name: grafana, jsonPointers: [/data] }
+    - { kind: Secret, name: api-keys, jsonPointers: [/data] }
+    - { kind: Secret, name: internal-keys, jsonPointers: [/data] }

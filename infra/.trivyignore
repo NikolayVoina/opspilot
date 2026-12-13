@@ -1,0 +1,6 @@
+# The server calls model APIs and registries whose addresses change, so it may connect out anywhere.
+AVD-AWS-0104
+AWS-0104
+# A public address without open ports replaces a NAT Gateway that costs about 35 USD a month.
+AVD-AWS-0164
+AWS-0164

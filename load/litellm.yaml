@@ -1,0 +1,15 @@
+# The gateway for the load test: the alias `fast` answers by itself, after a pause, and calls nobody.
+# So the test costs nothing and measures our own code, not Anthropic's speed on that day.
+model_list:
+  - model_name: fast
+    litellm_params:
+      model: openai/mock
+      api_key: none
+      # /ask calls the model twice: the Guard, which wants exactly this JSON, and then the answer.
+      # A mock has one reply for both, so the "answer" of the load test is this JSON too.
+      mock_response: '{"reason": "a load test question about runbooks [1]", "verdict": "allow"}'
+      # Seconds per call; two calls make the 1 second a real small model needs for a short answer.
+      mock_delay: 0.5
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
