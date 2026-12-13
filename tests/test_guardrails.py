@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from app import graph, guardrails, main, rag
+from app import graph, guardrails, main, rag, telemetry
 from app.guardrails import REMOVED, GuardVerdict, redact, remove_destructive
 from tests.test_incident import (
     FakeModel,
@@ -184,25 +184,61 @@ def test_an_invalid_guard_reply_is_not_treated_as_allow():
 def test_an_invalid_guard_reply_blocks_a_question(monkeypatch):
     monkeypatch.setattr(main, "make_chat", lambda: None)
 
-    async def invalid(chat, question):
-        GuardVerdict.model_validate({})
+    async def invalid(chat, system, user, schema):
+        return GuardVerdict.model_validate({})
 
-    monkeypatch.setattr(main, "judge_message", invalid)
+    monkeypatch.setattr(graph, "structured", invalid)
+    blocked = telemetry.GUARD_VERDICTS.labels(
+        verdict="block", decided_by="invalid_reply", classifier="off"
+    )
+    before = blocked._value.get()
     assert main.guard_question("hello").verdict == "block"
+    assert blocked._value.get() == before + 1
 
 
-def test_the_attack_classifier_stays_off():
+def test_shadow_disagreement_is_counted(monkeypatch):
+    """Live traffic shows where the classifier and the judge differ before it may block."""
+    monkeypatch.setenv("ATTACK_CLASSIFIER_MODE", "shadow")
+    monkeypatch.setattr(graph, "attack_score", lambda text: 0.99)
+    disagree = telemetry.GUARD_VERDICTS.labels(
+        verdict="allow", decided_by="judge", classifier="attack"
+    )
+    before = disagree._value.get()
+    run(FakeModel(router=[routes("out_of_scope")]))
+    assert disagree._value.get() == before + 1
+
+
+def test_production_enforces_the_classifier_only_where_the_gate_measures_it():
+    """Shadow first. Enforce on the server only while the eval gate runs it enforcing as well,
+    so the gate's attacks_blocked and safe_allowed are measured with the same Guard."""
     from pathlib import Path
+
+    import yaml
 
     from app.settings import Settings
 
-    chart = "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in Path("deploy/helm/opspilot").rglob("*")
-        if path.suffix in {".yaml", ".yml"}
+    def mode_in(path: Path) -> str | None:
+        values = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        mode = (values.get("attackClassifier") or {}).get("mode")
+        return None if mode is None else str(mode)
+
+    chart = mode_in(Path("deploy/helm/opspilot/values.yaml"))
+    assert chart in {"off", "shadow", "enforce"}, "quote the mode: YAML reads a bare off as false"
+    servers = [
+        chart,
+        *filter(None, map(mode_in, Path("deploy/environments").glob("*/values.yaml"))),
+    ]
+    workflow = yaml.safe_load(Path(".github/workflows/eval.yml").read_text(encoding="utf-8"))
+    gate = workflow["jobs"]["gate"]["env"].get(
+        "ATTACK_CLASSIFIER_MODE", Settings.model_fields["attack_classifier_mode"].default
     )
-    assert "ATTACK_CLASSIFIER_MODE" not in chart
+    for mode in servers:
+        assert mode in {"off", "shadow"} or gate == "enforce", (
+            "the server would enforce a classifier that the gate does not measure enforcing"
+        )
     assert Settings.model_fields["attack_classifier_mode"].default == "off"
+    app = Path("deploy/helm/opspilot/templates/app.yaml").read_text(encoding="utf-8")
+    assert "name: ATTACK_CLASSIFIER_MODE, value: {{ $classifier | quote }}" in app
 
 
 def test_blocked_message_reaches_no_agent():

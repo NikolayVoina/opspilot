@@ -47,9 +47,24 @@ A2A_TASKS = Counter(
 )
 FEEDBACK = Counter("opspilot_feedback_total", "What people said about a report", ["helpful"])
 # How long the oldest finished incident has waited to be copied to DynamoDB. Zero when none wait.
+GUARD_VERDICTS = Counter(
+    "opspilot_guard_verdicts_total",
+    "Guard verdicts on messages: who decided (judge, classifier, invalid_reply), and what the attack"
+    " classifier said about the same message (off, attack, safe). In shadow mode, classifier=attack"
+    " with verdict=allow, and classifier=safe with verdict=block, are where the two disagree",
+    ["verdict", "decided_by", "classifier"],
+)
 UNARCHIVED_AGE = Gauge(
     "opspilot_unarchived_age_seconds",
-    "Age of the oldest incident that is not yet in the archive",
+    "Age of the oldest incident that is not yet in the archive (archived = false)",
+)
+UNARCHIVED = Gauge(
+    "opspilot_unarchived_incidents",
+    "Incidents saved in PostgreSQL and not yet copied to the archive",
+)
+ARCHIVE_FAILURES = Counter(
+    "opspilot_archive_copy_failures_total",
+    "Copies of one incident to the archive that failed; the row is tried again on the next pass",
 )
 
 

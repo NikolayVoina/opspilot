@@ -30,6 +30,7 @@ Option 3. Terraform creates one server in a VPC that accepts no inbound connecti
 - About 0.13 USD an hour, and `terraform destroy` stops the bill.
 - One server and one copy of everything: if it dies, OpsPilot is down. Not acceptable in production.
 - Things EKS gives for free are missing or done by hand: several availability zones, control plane
-  upgrades, IAM roles per pod (the pods use the instance role instead).
+  upgrades, hosting the keys for IAM roles per pod (done with an S3 bucket instead,
+  [ADR-0019](0019-a-role-per-pod-through-the-clusters-own-oidc-issuer.md)).
 - Moving to EKS means new Terraform for the cluster and small changes to chart values (storage
   class, ingress, pod identity). The application manifests stay.

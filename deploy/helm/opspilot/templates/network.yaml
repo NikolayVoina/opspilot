@@ -20,11 +20,37 @@ A connection passes only when the sender's egress and the receiver's ingress bot
   ports: [{ protocol: TCP, port: 443 }]
 {{- end }}
 
-{{- /* The Kubernetes API server. It lives on the node, at an address that differs per cluster,
-       so the rule names its ports and not its address. */ -}}
+{{- /* The Kubernetes API server and nothing else: one rule per address, each one host and one
+       port. Two addresses, because a pod dials the Service (kubernetes.default.svc, port 443) and
+       the packet then goes on to the API server on the node (port 6443); which of the two the
+       policy sees depends on the network plugin. They differ per cluster: values
+       `kubeApi.endpoints`, or else read from the cluster at install time. Known nowhere (a plain
+       `helm template`): no rule, so these pods reach no API rather than any address. */ -}}
 {{- define "opspilot.kubeApi" -}}
-- to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [169.254.0.0/16] } }]
-  ports: [{ protocol: TCP, port: 443 }, { protocol: TCP, port: 6443 }]
+{{- $endpoints := list }}
+{{- range .Values.kubeApi.endpoints }}{{ $endpoints = append $endpoints (toString .) }}{{ end }}
+{{- if not $endpoints }}
+{{- $service := lookup "v1" "Service" "default" "kubernetes" }}
+{{- if $service }}
+{{- range $service.spec.ports }}{{ $endpoints = append $endpoints (printf "%s:%v" $service.spec.clusterIP .port) }}{{ end }}
+{{- end }}
+{{- $slice := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "kubernetes" }}
+{{- if $slice }}
+{{- range $slice.endpoints }}
+{{- range .addresses }}{{ $address := . }}
+{{- range $slice.ports }}{{ $endpoints = append $endpoints (printf "%s:%v" $address .port) }}{{ end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $endpoints }}
+{{- if not (regexMatch "^[0-9]{1,3}(\\.[0-9]{1,3}){3}:[0-9]{1,5}$" .) }}
+{{- fail (printf "kubeApi.endpoints: %q is not an IPv4 address:port" .) }}
+{{- end }}
+{{- $parts := splitList ":" . }}
+- to: [{ ipBlock: { cidr: {{ index $parts 0 }}/32 } }]
+  ports: [{ protocol: TCP, port: {{ index $parts 1 }} }]
+{{- end }}
 {{- end }}
 
 {{- define "opspilot.from" -}}
@@ -79,11 +105,9 @@ spec:
     {{- if $obs }}
     {{- include "opspilot.pod" (dict "name" "tempo" "ports" (list 4318)) | nindent 4 }}
     {{- end }}
+    # Includes AWS STS and DynamoDB: the api trades its ServiceAccount token for its own role
+    # there. No pod of this namespace may reach the metadata address and the server's role.
     {{- include "opspilot.web" . | nindent 4 }}
-    # The server's AWS role, through the metadata address: it saves incidents to DynamoDB.
-    # LiteLLM is the only other pod with this rule, and only when Bedrock is on.
-    - to: [{ ipBlock: { cidr: 169.254.169.254/32 } }]
-      ports: [{ protocol: TCP, port: 80 }]
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -99,13 +123,9 @@ spec:
     {{- if $obs }}
     {{- include "opspilot.pod" (dict "name" "prometheus" "ports" (list 9090)) | nindent 4 }}
     {{- end }}
-    # The Kubernetes API only, on a private address: the cluster service is 443 and the node is
-    # 6443. 0.0.0.0/0 on 443 would let this pod open HTTPS to the internet.
-    - to:
-        - ipBlock: { cidr: 10.0.0.0/8 }
-        - ipBlock: { cidr: 172.16.0.0/12 }
-        - ipBlock: { cidr: 192.168.0.0/16 }
-      ports: [{ protocol: TCP, port: 443 }, { protocol: TCP, port: 6443 }]
+    # The Kubernetes API server's own addresses, to read the demo pods. Not a range: a range on
+    # 443 would let this pod open HTTPS to other hosts in it, or to the internet.
+    {{- include "opspilot.kubeApi" . | trim | nindent 4 }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -122,13 +142,8 @@ spec:
     {{- if $own }}
     {{- include "opspilot.pod" (dict "label" "role" "name" "model-server" "ports" (list 8000)) | nindent 4 }}
     {{- end }}
+    # Includes AWS STS and Bedrock, when Bedrock is on: LiteLLM's own role may call one model.
     {{- include "opspilot.web" . | nindent 4 }}
-    {{- if .Values.bedrock.enabled }}
-    # The server's AWS role, through the metadata address, to call Claude on Bedrock when the
-    # Anthropic API fails. The role may only invoke that one model (infra/cluster, ADR-0016).
-    - to: [{ ipBlock: { cidr: 169.254.169.254/32 } }]
-      ports: [{ protocol: TCP, port: 80 }]
-    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -197,7 +212,7 @@ spec:
     - from: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: {{ .Values.cnpgNamespace }} } } }]
       ports: [{ protocol: TCP, port: 8000 }, { protocol: TCP, port: 5432 }]
   egress:
-    {{- include "opspilot.kubeApi" . | nindent 4 }}
+    {{- include "opspilot.kubeApi" . | trim | nindent 4 }}
 {{- if $obs }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -219,7 +234,7 @@ spec:
     {{- if $own }}
     {{- include "opspilot.pod" (dict "label" "role" "name" "model-server" "ports" (list 8000)) | nindent 4 }}
     {{- end }}
-    {{- include "opspilot.kubeApi" . | nindent 4 }}
+    {{- include "opspilot.kubeApi" . | trim | nindent 4 }}
     # The kubelet of each node, for the memory and CPU of every container
     - to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [169.254.0.0/16] } }]
       ports: [{ protocol: TCP, port: 10250 }]
@@ -271,5 +286,5 @@ spec:
   policyTypes: [Egress]
   egress:
     {{- include "opspilot.pod" (dict "name" "loki" "ports" (list 3100)) | nindent 4 }}
-    {{- include "opspilot.kubeApi" . | nindent 4 }}
+    {{- include "opspilot.kubeApi" . | trim | nindent 4 }}
 {{- end }}

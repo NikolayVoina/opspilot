@@ -74,8 +74,10 @@ jobs:
           cp litellm/config.yaml deploy/helm/opspilot/files/litellm.yaml
           # No --wait: it would also wait for the demo services, which are broken on purpose and
           # never become ready. Helm still waits for its two jobs (ingest, keys) to finish.
+          # A made-up role for the api, to check the token it would show AWS (no AWS is called).
           helm upgrade --install opspilot deploy/helm/opspilot --namespace opspilot \
-            --set image=opspilot:ci --set externalSecrets.enabled=false --timeout 20m
+            --set image=opspilot:ci --set externalSecrets.enabled=false --timeout 20m \
+            --set awsRoles.api=arn:aws:iam::000000000000:role/opspilot-api
           for workload in deployment/api deployment/mcp deployment/litellm deployment/redis \
               statefulset/weaviate deployment/grafana statefulset/prometheus deployment/tempo \
               statefulset/loki deployment/alloy; do
@@ -140,6 +142,42 @@ jobs:
               Redis(host="redis-state", socket_timeout=5).ping()
               raise SystemExit("Redis answered without the password")
           except AuthenticationError:
+              pass
+          print("ok")'
+      - name: The api's AWS token is for AWS STS only and names the api's ServiceAccount
+        run: |
+          kubectl exec --namespace opspilot deploy/api -c api -- python -c '
+          import base64, json, os
+          import boto3
+
+          token = open(os.environ["AWS_WEB_IDENTITY_TOKEN_FILE"]).read()
+          claims = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=="))
+          assert claims["aud"] == ["sts.amazonaws.com"], claims["aud"]
+          assert claims["sub"] == "system:serviceaccount:opspilot:api", claims["sub"]
+          # boto3 picks the token, not some other credentials; it calls STS only when used.
+          method = boto3.Session().get_credentials().method
+          assert method == "assume-role-with-web-identity", method
+          assert not os.path.exists("/var/run/secrets/kubernetes.io/serviceaccount/token"), "a Kubernetes API token is mounted"
+          print("ok")'
+      - name: The mcp pod reaches the Kubernetes API at its exact addresses, and nothing else on 443
+        run: |
+          kubectl get networkpolicy mcp --namespace opspilot -o json | python3 -c '
+          import json, sys
+          cidrs = [t["ipBlock"]["cidr"] for rule in json.load(sys.stdin)["spec"]["egress"]
+                   for t in rule.get("to", []) if "ipBlock" in t]
+          assert cidrs and all(c.endswith("/32") for c in cidrs), cidrs
+          print("ok", cidrs)'
+          kubectl exec --namespace opspilot deploy/mcp -- python -c '
+          import socket
+          from mcp_server.kubernetes_backend import KubernetesBackend
+
+          # The namespace it may read: the demo services, broken on purpose but there.
+          pods = KubernetesBackend("demo")._pods()
+          assert pods, "the mcp pod read no pods through the Kubernetes API"
+          try:
+              socket.create_connection(("1.1.1.1", 443), timeout=4).close()
+              raise SystemExit("the mcp pod opened HTTPS to the internet")
+          except OSError:
               pass
           print("ok")'
       - name: A pod that no policy names reaches nothing

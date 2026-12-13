@@ -44,7 +44,14 @@ kubectl create secret generic repo-opspilot -n argocd --from-literal=type=git --
 kubectl label secret repo-opspilot -n argocd argocd.argoproj.io/secret-type=repository
 
 echo "--- 1. Argo CD renders the real chart from Git and applies it"
+# What Terraform and the server's boot script fill in. The roles are made up: there is no AWS here.
+role=arn:aws:iam::000000000000:role
+api_service=$(kubectl get service kubernetes -n default -o jsonpath='{.spec.clusterIP}:{.spec.ports[0].port}')
+api_node=$(kubectl get endpointslice kubernetes -n default -o jsonpath='{.endpoints[0].addresses[0]}:{.ports[0].port}')
 sed -e "s|\${repo_url}|$REPO_URL|" -e "s|\${revision}|$REVISION|" -e "s|\${image_repository}|example/opspilot|" \
+  -e "s|\${api_role}|$role/opspilot-api|" -e "s|\${litellm_role}|$role/opspilot-litellm|" \
+  -e "s|\${external_secrets_role}|$role/opspilot-external-secrets|" \
+  -e "s|@KUBE_API_SERVICE@|$api_service|" -e "s|@KUBE_API_NODE@|$api_node|" \
   deploy/argocd/application.yaml | kubectl apply -f -
 # No version is promoted in Git at first, so give the digest here.
 kubectl patch applications.argoproj.io opspilot -n argocd --type json -p '[{"op":"add","path":"/spec/source/helm/parameters/-",
@@ -56,6 +63,14 @@ wait_for 30 "the api got the image from the two halves" \
 kubectl get deployment api -n opspilot -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}' | grep -q '^example/opspilot@sha256:0000'
 kubectl get configmap litellm -n opspilot -o jsonpath='{.data.config\.yaml}' | grep -q model_list
 echo "ok: the LiteLLM config came from /litellm/config.yaml"
+# The two values only the boot script knows reached the chart: the mcp pod may reach the API at
+# exactly those addresses, and the api pod carries its role.
+cidrs=$(kubectl get networkpolicy mcp -n opspilot -o jsonpath='{range .spec.egress[*].to[*]}{.ipBlock.cidr}{" "}{end}')
+for want in "${api_service%:*}/32" "${api_node%:*}/32"; do
+  case " $cidrs " in *" $want "*) ;; *) echo "NOT OK: the mcp policy has [$cidrs], not $want"; exit 1 ;; esac
+done
+kubectl get serviceaccount api -n opspilot -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}' | grep -q 'role/opspilot-api$'
+echo "ok: the API addresses and the roles came from the Application"
 
 echo "--- 2. Argo CD puts back what is changed by hand"
 good=busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec

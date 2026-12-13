@@ -67,6 +67,9 @@ class Settings(BaseSettings):
     incident_db: str = "data/incidents.db"
     checkpoint_db: str = "data/checkpoints.db"
     incident_table: str | None = None
+    # The last copy to the archive when the api stops. It must end inside the pod's grace period
+    # (terminationGracePeriodSeconds in app.yaml), after uvicorn's own wait for open requests.
+    archive_shutdown_seconds: float = Field(default=10, gt=0)
     # Jobs, share claims and rate limits. LiteLLM's reply cache is a different Redis.
     redis_url: str | None = None
 

@@ -1,5 +1,6 @@
 # What Argo CD keeps the cluster equal to: the chart in this repository, as it is on main.
-# The three places marked with a dollar sign are filled in by Terraform on the server and by the test in CI.
+# The places marked with a dollar sign are filled in by Terraform, the two marked with @ by the
+# server's boot script (they are known only once Kubernetes runs), and all of them by the test in CI.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -17,6 +18,16 @@ spec:
       valueFiles: [/deploy/environments/server/values.yaml]
       parameters:
         - { name: imageRepository, value: "${image_repository}" }
+      valuesObject:
+        # The AWS role of each pod, as on a server without Argo CD (deploy.sh, /etc/opspilot/aws.yaml).
+        awsRoles:
+          api: "${api_role}"
+          litellm: "${litellm_role}"
+          externalSecrets: "${external_secrets_role}"
+        # Argo CD renders the chart without looking into the cluster, so the network policy
+        # learns the Kubernetes API's addresses from here.
+        kubeApi:
+          endpoints: ["@KUBE_API_SERVICE@", "@KUBE_API_NODE@"]
       # The chart needs the LiteLLM config, which lives outside the chart folder.
       fileParameters:
         - { name: litellmConfig, path: /litellm/config.yaml }

@@ -134,15 +134,15 @@ install() {  # install EXTRA_HELM_ARGUMENTS...
   helm upgrade --install "$RELEASE" "$CHART" --namespace "$NAMESPACE" --create-namespace \
     --set "image=$IMAGE" --wait=hookOnly --timeout "${WAIT_SECONDS}s" --history-max 10 "$@"
 }
-# The role External Secrets assumes. Terraform writes it; it is not in the chart, because the
-# api pod can read instance user-data and must not learn this id.
-secrets=()
-if [ -f /etc/opspilot/external-secrets.yaml ]; then
-  secrets=(-f /etc/opspilot/external-secrets.yaml)
+# The AWS role of each pod (awsRoles), written by the server's boot script from Terraform.
+# They depend on the AWS account, so they are not in the chart.
+roles=()
+if [ -f /etc/opspilot/aws.yaml ]; then
+  roles=(-f /etc/opspilot/aws.yaml)
 fi
-install --no-hooks "${secrets[@]}" "$@" || go_back "Helm could not apply the new version."
+install --no-hooks "${roles[@]}" "$@" || go_back "Helm could not apply the new version."
 ready || go_back "the new version did not become ready in $WAIT_SECONDS seconds."
-install "${secrets[@]}" "$@" || go_back "a job of the chart failed."
+install "${roles[@]}" "$@" || go_back "a job of the chart failed."
 { old_pods_gone && smoke; } || go_back "the smoke test did not pass."
 
 echo "DEPLOY OK: $IMAGE is running and answers."

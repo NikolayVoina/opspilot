@@ -10,6 +10,7 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from sqlalchemy import create_engine, text
 
+import app.approvals  # noqa: F401 - adds its table to `metadata`
 from app.incidents import database_url, metadata, open_store
 
 
@@ -24,6 +25,7 @@ def database(request, tmp_path, monkeypatch):
     engine = create_engine(database_url().replace("+aiosqlite", ""))
     with engine.begin() as db:
         db.execute(text("DELETE FROM incidents"))
+        db.execute(text("DELETE FROM approvals"))
     yield engine
     engine.dispose()
 

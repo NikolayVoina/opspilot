@@ -62,6 +62,13 @@ jobs:
               --show-only templates/selfhosted.yaml --show-only templates/network.yaml \
               --show-only templates/observability.yaml >> rendered.yaml
           done
+          # As on the server: each pod's AWS role, and the Kubernetes API's addresses.
+          echo "---" >> rendered.yaml
+          helm template opspilot deploy/helm/opspilot --set image=example/opspilot:test \
+            --set awsRoles.api=arn:aws:iam::000000000000:role/opspilot-api \
+            --set awsRoles.litellm=arn:aws:iam::000000000000:role/opspilot-litellm \
+            --set awsRoles.externalSecrets=arn:aws:iam::000000000000:role/opspilot-external-secrets \
+            --set 'kubeApi.endpoints={10.43.0.1:443,10.20.1.10:6443}' >> rendered.yaml
           # The signature check is turned on by the deploy, so render it too.
           echo "---" >> rendered.yaml
           helm template opspilot deploy/helm/opspilot --set image=example/opspilot:test \
@@ -79,7 +86,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: shellcheck --severity=warning deploy/server/deploy.sh tests/deploy/test_rollback.sh tests/gitops/test_argocd.sh
+      - run: shellcheck --severity=warning deploy/server/deploy.sh tests/deploy/test_rollback.sh tests/gitops/test_argocd.sh infra/cluster/publish-oidc.sh
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with: { version: v4.3.3 }
       - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2

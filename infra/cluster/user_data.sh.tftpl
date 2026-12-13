@@ -3,11 +3,31 @@
 set -euo pipefail
 export HOME=/root PATH="$PATH:/usr/local/bin"
 
+# service-account-issuer: Kubernetes signs ServiceAccount tokens as this address, the S3 bucket
+# that holds the cluster's public keys, so AWS STS can check a pod's token and give it its role
+# (infra/cluster/main.tf, "What each pod may do in AWS"). Tokens for the cluster itself keep
+# k3s's own audiences.
+# shutdown-grace-period: when the server is stopped (spot reclaim, terraform destroy), the kubelet
+# holds the shutdown for a minute and stops the pods first, the way `kubectl delete` would, so
+# the api gets SIGTERM and makes its last copy to the archive.
 curl -sfL --retry 5 https://get.k3s.io | \
   INSTALL_K3S_VERSION="${k3s_version}" INSTALL_K3S_SKIP_SELINUX_RPM=true \
-  sh -s - --disable traefik --disable servicelb
+  sh -s - --disable traefik --disable servicelb \
+  --kube-apiserver-arg=service-account-issuer=${oidc_issuer} \
+  --kube-apiserver-arg=service-account-jwks-uri=${oidc_issuer}/openid/v1/jwks \
+  --kubelet-arg=shutdown-grace-period=60s --kubelet-arg=shutdown-grace-period-critical-pods=15s
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 until k3s kubectl get nodes 2>/dev/null | grep -q ' Ready'; do sleep 3; done
+
+# The AWS role of each pod, for deploy.sh. Role names are not secrets; no pod of ours can read
+# this file or the user-data it comes from.
+install -d -m 755 /etc/opspilot
+cat > /etc/opspilot/aws.yaml <<'AWS_ROLES'
+awsRoles:
+  api: "${pod_roles["api"]}"
+  litellm: "${pod_roles["litellm"]}"
+  externalSecrets: "${pod_roles["external-secrets"]}"
+AWS_ROLES
 
 cd /tmp
 archive="helm-${helm_version}-linux-amd64.tar.gz"
@@ -57,6 +77,11 @@ helm upgrade --install argocd argo-cd --repo https://argoproj.github.io/argo-hel
 cat > /tmp/argocd-manifests.yaml <<'ARGOCD_MANIFESTS'
 ${argocd_manifests}
 ARGOCD_MANIFESTS
+# Argo CD renders the chart without looking into the cluster, so the address of the Kubernetes
+# API, which the network policy names, is written into the Application here.
+api_service=$(k3s kubectl get service kubernetes -n default -o jsonpath='{.spec.clusterIP}:{.spec.ports[0].port}')
+api_node=$(k3s kubectl get endpointslice kubernetes -n default -o jsonpath='{.endpoints[0].addresses[0]}:{.ports[0].port}')
+sed -i -e "s|@KUBE_API_SERVICE@|$api_service|" -e "s|@KUBE_API_NODE@|$api_node|" /tmp/argocd-manifests.yaml
 k3s kubectl apply -f /tmp/argocd-manifests.yaml
 %{ endif ~}
 touch /var/lib/opspilot-ready

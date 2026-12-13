@@ -33,6 +33,7 @@ its TTL. The reply cache may: it is small and uses `allkeys-lru`. Neither server
 - If Redis is down, nothing breaks: LiteLLM calls the model, and each copy of the api shares in its
   own memory.
 - After a restart of the reply cache, saved model replies are gone. Jobs stay until their TTL
-  unless their own Redis restarts.
+  unless their own Redis restarts. A job that waits for a person is also a database row
+  ([ADR-0018](0018-durable-state-in-postgres-coordination-in-redis.md)), so it survives both.
 - Sharing by meaning can be wrong in both directions. The threshold and the "different services are
   never merged" rule are covered by tests ([`tests/test_shared.py`](../../tests/test_shared.py)).

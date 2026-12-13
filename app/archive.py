@@ -123,41 +123,61 @@ def open_archive() -> Archive | None:
     return Archive(boto3.resource("dynamodb", config=config).Table(name))
 
 
-def note_unarchived_age(oldest: datetime | None) -> None:
-    """How long the oldest not-yet-copied incident has waited. Zero when the queue is clear."""
-    if oldest is None:
-        telemetry.UNARCHIVED_AGE.set(0)
+# Rows read from the database at a time. A pass reads page after page until the queue ends.
+PAGE = 50
+
+
+async def note_queue(store: IncidentStore) -> None:
+    """How many incidents wait for the archive, and how long the oldest has waited."""
+    try:
+        count, oldest = await store.unarchived()
+    except Exception:
+        # The database is down: the numbers stay as they were, and /readyz says what is wrong.
+        log.exception("cannot count the incidents that wait for the archive")
         return
-    telemetry.UNARCHIVED_AGE.set(max(0.0, (datetime.now(UTC) - utc(oldest)).total_seconds()))
+    telemetry.UNARCHIVED.set(count)
+    age = (datetime.now(UTC) - utc(oldest)).total_seconds() if oldest is not None else 0.0
+    telemetry.UNARCHIVED_AGE.set(max(0.0, age))
 
 
 async def copy_waiting(store: IncidentStore, archive: Archive) -> None:
-    """Copies each waiting row on its own. One that fails stays uncopied and does not hold the rest."""
-    oldest_failed: datetime | None = None
-    for row in await store.not_archived():
-        try:
-            await asyncio.to_thread(
-                archive.save, row.id, row.created_at, row.description, row.report, row.client
-            )
-        except Exception:
-            # One row failing must not stop the rows behind it.
-            log.exception("cannot copy incident %s to DynamoDB", row.id)
-            if oldest_failed is None:
-                oldest_failed = row.created_at
-            continue
-        await store.mark_archived(row.id)
-    note_unarchived_age(oldest_failed)
+    """One pass over the whole queue, oldest first, one row at a time.
+
+    A row that fails stays where it is, is counted, and is tried again on the next pass. It holds
+    back neither the rows after it on its page nor the pages after that, however many fail."""
+    after: tuple[datetime, str] | None = None
+    while True:
+        rows = await store.not_archived(PAGE, after)
+        for row in rows:
+            try:
+                await asyncio.to_thread(
+                    archive.save, row.id, row.created_at, row.description, row.report, row.client
+                )
+            except Exception:
+                telemetry.ARCHIVE_FAILURES.inc()
+                log.exception("cannot copy incident %s to DynamoDB", row.id)
+                continue
+            await store.mark_archived(row.id)
+        if len(rows) < PAGE:
+            break
+        after = (rows[-1].created_at, rows[-1].id)
+    await note_queue(store)
 
 
 async def shutdown_copying(
-    task: asyncio.Task[None], store: IncidentStore, archive: Archive
+    task: asyncio.Task[None], store: IncidentStore, archive: Archive, seconds: float = 10
 ) -> None:
-    """Stops the periodic copy and runs it once more, so a shutdown does not drop the last rows."""
+    """Stops the periodic copy and makes one more pass, so a shutdown does not leave the last
+    reports only on this server's disk. The pass gets `seconds` and no more: Kubernetes kills the
+    pod when its grace period ends (deploy/helm/opspilot/templates/app.yaml), finished or not."""
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await task
     try:
-        await copy_waiting(store, archive)
+        await asyncio.wait_for(copy_waiting(store, archive), seconds)
+    except TimeoutError:
+        log.warning("the final archive copy ran out of time; the rest waits in PostgreSQL")
+        await note_queue(store)
     except Exception:
         # Shutting down must still finish if the last copy fails.
         log.exception("final archive copy failed")

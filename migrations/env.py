@@ -1,6 +1,7 @@
 from alembic import context
 from sqlalchemy import create_engine
 
+import app.approvals  # noqa: F401 - adds its table to `metadata`
 from app.incidents import database_url, metadata
 
 engine = create_engine(database_url().replace("+aiosqlite", ""))

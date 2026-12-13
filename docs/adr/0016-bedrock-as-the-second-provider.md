@@ -44,9 +44,9 @@ once, by hand; the server never needs the right to buy anything.
 
 - An outage of the Anthropic API no longer stops the agents. LiteLLM counts the failures, rests the
   failing provider for a while (cooldown), and Langfuse shows which provider answered each call.
-- The LiteLLM pod may now reach the instance metadata address, so it holds the server's AWS role.
-  On one k3s server all pods share that role; the role's other rights (DynamoDB, two secrets) are
-  small. On EKS this would be EKS Pod Identity, with a role for the LiteLLM pod only.
+- The LiteLLM pod needs an AWS identity. At first it read the server's role from the metadata
+  address, shared with the api; since [ADR-0019](0019-a-role-per-pod-through-the-clusters-own-oidc-issuer.md)
+  it has a role of its own that may call this one model and nothing else.
 - Bedrock has its own quotas per account and Region (tokens and requests per minute); a new account
   starts low. During a long Anthropic outage Bedrock may throttle, and then `fast-backup` is tried.
 - The judge (`judge`, Sonnet) and the eval gate still use Anthropic only. A judge that changes
