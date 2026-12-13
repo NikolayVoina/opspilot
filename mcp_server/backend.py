@@ -14,6 +14,18 @@ Metric = Literal["memory_mib", "memory_limit_mib", "cpu_millicores"]
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "cluster.json"
 
 
+def resolve_pod(pod: str, names: list[str]) -> tuple[str | None, dict[str, Any] | None]:
+    """The one pod a name means. An exact name wins. A prefix is used only when just one pod has it."""
+    if pod in names:
+        return pod, None
+    matches = sorted(name for name in names if pod and name.startswith(pod))
+    if len(matches) == 1:
+        return matches[0], None
+    if matches:
+        return None, {"error": f"pod {pod!r} matches more than one pod", "known_pods": matches}
+    return None, {"error": f"pod {pod!r} not found", "known_pods": sorted(names)}
+
+
 class ClusterBackend(Protocol):
     name: str
 
@@ -36,15 +48,14 @@ class FixtureBackend:
     def __init__(self, path: Path = FIXTURES):
         self.pods: dict[str, dict[str, Any]] = json.loads(path.read_text(encoding="utf-8"))
 
-    def _find(self, pod: str) -> str | None:
-        """Exact name first, then a name prefix, so `payments-api` finds `payments-api-7c9d`."""
-        if pod in self.pods:
-            return pod
-        return next((p for p in self.pods if pod and p.startswith(pod)), None)
+    def _find(self, pod: str) -> tuple[str | None, dict[str, Any] | None]:
+        """Exact name first, then a prefix when it matches one pod and not two."""
+        return resolve_pod(pod, list(self.pods))
 
     def _read(self, pod: str, key: str) -> dict[str, Any]:
-        if not (name := self._find(pod)):
-            return {"error": f"pod {pod!r} not found", "known_pods": sorted(self.pods)}
+        name, error = self._find(pod)
+        if error or name is None:
+            return error or {"error": f"pod {pod!r} not found", "known_pods": sorted(self.pods)}
         return {"pod": name, key: self.pods[name][key]}
 
     def pod_status(self, pod: str | None) -> dict[str, Any]:

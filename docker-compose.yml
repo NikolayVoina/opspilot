@@ -55,11 +55,18 @@ services:
       POSTGRES_PASSWORD: litellm
       POSTGRES_DB: litellm
 
-  # The shared cache. It writes nothing to disk: after a restart it is simply empty.
+  # LiteLLM's reply cache. It writes nothing to disk, and allkeys-lru may drop any key.
   redis:
     image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     # A password as on the server, so that the same LiteLLM config works in both places.
     command: [redis-server, --save, "", --appendonly, "no", --maxmemory, 64mb, --maxmemory-policy, allkeys-lru,
+              --requirepass, "${REDIS_PASSWORD:-only-for-a-laptop}"]
+
+  # Jobs, share claims and rate limits. noeviction keeps each key until its TTL.
+  # A restart of the cache above does not empty this one.
+  redis-state:
+    image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    command: [redis-server, --save, "", --appendonly, "no", --maxmemory, 256mb, --maxmemory-policy, noeviction,
               --requirepass, "${REDIS_PASSWORD:-only-for-a-laptop}"]
 
   weaviate:
@@ -109,7 +116,7 @@ services:
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
       WEAVIATE_URL: http://weaviate:8080
       MCP_URL: http://mcp:8001/mcp
-      REDIS_URL: redis://:${REDIS_PASSWORD:-only-for-a-laptop}@redis:6379
+      REDIS_URL: redis://:${REDIS_PASSWORD:-only-for-a-laptop}@redis-state:6379
       PROMPT_SOURCE: ${PROMPT_SOURCE:-langfuse}
       LLM_CALLS_PER_MINUTE: ${LLM_CALLS_PER_MINUTE:-30}
       # Client keys: hashes made with python -m app.auth new <name>. Or OPSPILOT_AUTH=off on a laptop.
@@ -129,7 +136,7 @@ services:
       litellm: { condition: service_started }
       weaviate: { condition: service_started }
       mcp: { condition: service_started }
-      redis: { condition: service_started }
+      redis-state: { condition: service_started }
       api-data-owner: { condition: service_completed_successfully }
     ports:
       - "127.0.0.1:8000:8000"

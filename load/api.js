@@ -34,8 +34,9 @@ export const options = {
       exec: 'ask',
       startRate: Math.ceil(ASK_RATE / 2),
       timeUnit: '1s',
-      preAllocatedVUs: 20,
-      maxVUs: 60,
+      // The peak rate times a 2-second answer, twice over: no VU is started in the middle of a run.
+      preAllocatedVUs: ASK_RATE * 4,
+      maxVUs: ASK_RATE * 12,
       stages: [
         { duration: '1m', target: Math.ceil(ASK_RATE / 2) },
         { duration: '10s', target: ASK_RATE },
@@ -49,8 +50,10 @@ export const options = {
       rate: READ_RATE,
       timeUnit: '1s',
       duration: '1m50s',
-      preAllocatedVUs: 10,
-      maxVUs: 40,
+      // Enough VUs ready for a 2-second pause of the runner. k6 starts a missing VU only after an
+      // iteration was due, and drops that iteration; a shared runner pauses now and then.
+      preAllocatedVUs: READ_RATE * 2,
+      maxVUs: READ_RATE * 4,
     },
   },
   // The run fails, and CI goes red, when any of these does not hold.

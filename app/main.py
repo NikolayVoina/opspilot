@@ -20,7 +20,7 @@ from redis.exceptions import RedisError
 from starlette.middleware.base import RequestResponseEndpoint
 
 from app import a2a, health, quality, telemetry
-from app.archive import keep_copying, open_archive
+from app.archive import keep_copying, open_archive, shutdown_copying
 from app.auth import caller
 from app.checkpoints import open_checkpointer
 from app.citations import Source, cited_sources, format_context
@@ -73,8 +73,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await background.stop()
         await warm_up
         await asyncio.gather(*quality.running, return_exceptions=True)
-        if copying:
-            copying.cancel()
+        if archive is not None and copying is not None:
+            await shutdown_copying(copying, store, archive)
         if app.state.redis:
             await app.state.redis.aclose()
     get_client().flush()
@@ -261,6 +261,7 @@ def to_report(state: State) -> IncidentReport:
 
 
 def open_redis() -> Redis | None:
+    """The durable Redis: jobs, share claims and rate limits. Not LiteLLM's reply cache."""
     url = get_settings().redis_url
     return Redis.from_url(url, socket_timeout=3, socket_connect_timeout=3) if url else None
 
@@ -327,8 +328,8 @@ def guard_question(question: str) -> GuardVerdict:
     try:
         return asyncio.run(judge())  # /ask runs in a worker thread, which has no event loop
     except ValidationError:
-        # As in /incident: the runbooks are read-only, so a missed attack costs less than silence.
-        return GuardVerdict(reason="the guard reply was not valid", verdict="allow")
+        # As in /incident: a reply that is not a verdict is not permission.
+        return GuardVerdict(reason="the guard reply was not valid", verdict="block")
 
 
 def answer(body: Ask, who: Caller = NOBODY) -> Answer:
@@ -386,7 +387,9 @@ async def investigate(
     report = to_report(state)
     telemetry.INVESTIGATIONS.inc()
     quality.evaluate_sample(judge, state)
-    await store.save(report.incident_id, description, report.model_dump(mode="json"))
+    await store.save(
+        report.incident_id, description, report.model_dump(mode="json"), client=who.user_id or ""
+    )
     return report
 
 
@@ -400,11 +403,13 @@ async def incident(body: Incident, request: Request) -> IncidentReport:
 
 
 async def handle(state: Any, description: str, who: Caller = NOBODY) -> IncidentReport:
+    # Shared only with callers of the same client: the report is saved under that client.
     report, callers = await state.incidents.run(
         description,
         lambda: investigate(
             state.graph, state.store, description, who, getattr(state, "judge", None)
         ),
+        scope=who.user_id or "",
     )
     telemetry.INCIDENTS.labels(route=report.route, shared=str(callers > 1).lower()).inc()
     callers = await count_caller(state.redis, report.incident_id, callers)
@@ -418,7 +423,7 @@ async def start_investigation(body: Investigation, request: Request, response: R
     the Location header until the status is `done` or `failed`, or `waiting` when `approval` was
     asked for: then POST a decision to /v1/investigations/{id}/decision."""
     state, description = request.app.state, redact(body.description)
-    job = Job(id=uuid4().hex)
+    job = Job(id=uuid4().hex, client=request.state.client)
     await state.jobs.put(job)
     work = finish_with_approval if body.approval else finish
     state.background.start(work(state, job, description, who_asks(request)))
@@ -446,7 +451,12 @@ async def settle(state: Any, job: Job, description: str, result: State) -> Job:
     report = to_report(result)
     telemetry.INVESTIGATIONS.inc()
     quality.evaluate_sample(getattr(state, "judge", None), result)
-    await state.store.save(report.incident_id, description, report.model_dump(mode="json"))
+    await state.store.save(
+        report.incident_id,
+        description,
+        report.model_dump(mode="json"),
+        client=job.client,
+    )
     return job.model_copy(
         update={"status": "done", "report": report.model_dump(mode="json"), "question": None}
     )
@@ -469,7 +479,9 @@ async def decide(job_id: str, body: DecisionIn, request: Request, response: Resp
     stopped: the checkpointer kept its state, so this copy of the api need not be the one that ran it."""
     state = request.app.state
     job: Job | None = await state.jobs.get(job_id)
-    if job is None or job.status != "waiting" or job.incident_id is None:
+    if job is None or job.client != request.state.client:
+        raise HTTPException(404, "no investigation with this id in the last day")
+    if job.status != "waiting" or job.incident_id is None:
         raise HTTPException(409, "this investigation is not waiting for a decision")
     decision = Decision(approve=body.approve, note=redact(body.note), by=request.state.client)
     job = job.model_copy(update={"status": "running"})
@@ -494,7 +506,7 @@ async def resume(state: Any, job: Job, decision: Decision) -> None:
 @v1.get("/investigations/{job_id}")
 async def investigation(job_id: str, request: Request, response: Response) -> Job:
     job: Job | None = await request.app.state.jobs.get(job_id)
-    if job is None:
+    if job is None or job.client != request.state.client:
         raise HTTPException(404, "no investigation with this id in the last day")
     # Work runs in the copy of the api that took it. If that copy died, nobody will finish it.
     age = (datetime.now(UTC) - job.updated_at).total_seconds()
@@ -510,7 +522,7 @@ async def newest_incidents(
     request: Request, limit: int = Query(20, ge=1, le=100), before: str | None = None
 ) -> IncidentPage:
     try:
-        rows, next_page = await request.app.state.store.newest(limit, before)
+        rows, next_page = await request.app.state.store.newest(limit, before, request.state.client)
     except ValueError as e:
         raise HTTPException(422, "`before` is not a value from `next`") from e
     found = [
@@ -529,7 +541,9 @@ async def archived_incidents(
     if archive is None:
         return IncidentPage(incidents=[], next=None)
     try:
-        items, next_page = await asyncio.to_thread(archive.newest, limit, before)
+        items, next_page = await asyncio.to_thread(
+            archive.newest, limit, before, request.state.client
+        )
     except ValueError as e:
         raise HTTPException(422, "`before` is not a value from `next`") from e
     return IncidentPage(incidents=[IncidentSummary(**i) for i in items], next=next_page)
@@ -538,9 +552,10 @@ async def archived_incidents(
 @v1.get("/incident/{incident_id}")
 async def saved_incident(incident_id: str, request: Request) -> IncidentReport:
     """From hot storage, or else from cold."""
-    report = await request.app.state.store.load(incident_id)
+    client = request.state.client
+    report = await request.app.state.store.load(incident_id, client)
     if report is None and (archive := request.app.state.archive):
-        report = await asyncio.to_thread(archive.load, incident_id)
+        report = await asyncio.to_thread(archive.load, incident_id, client)
     if report is None:
         raise HTTPException(404, "no finished incident with this id")
     return IncidentReport.model_validate(report)

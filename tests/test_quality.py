@@ -164,6 +164,7 @@ def test_an_incident_without_a_trace_cannot_take_feedback():
         "sources": [],
         "steps": [],
     }
+    store.owners["old"] = "anonymous"
 
     async def scenario(http):
         return (await http.post("/v1/incident/old/feedback", json={"helpful": True})).status_code

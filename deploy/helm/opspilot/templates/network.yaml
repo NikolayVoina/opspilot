@@ -74,7 +74,7 @@ spec:
     {{- include "opspilot.pod" (dict "name" "litellm" "ports" (list 4000)) | nindent 4 }}
     {{- include "opspilot.pod" (dict "name" "weaviate" "ports" (list 8080 50051)) | nindent 4 }}
     {{- include "opspilot.pod" (dict "name" "mcp" "ports" (list 8001)) | nindent 4 }}
-    {{- include "opspilot.pod" (dict "name" "redis" "ports" (list 6379)) | nindent 4 }}
+    {{- include "opspilot.pod" (dict "name" "redis-state" "ports" (list 6379)) | nindent 4 }}
     {{- include "opspilot.pod" (dict "label" "cnpg.io/cluster" "name" "db" "ports" (list 5432)) | nindent 4 }}
     {{- if $obs }}
     {{- include "opspilot.pod" (dict "name" "tempo" "ports" (list 4318)) | nindent 4 }}
@@ -99,7 +99,13 @@ spec:
     {{- if $obs }}
     {{- include "opspilot.pod" (dict "name" "prometheus" "ports" (list 9090)) | nindent 4 }}
     {{- end }}
-    {{- include "opspilot.kubeApi" . | nindent 4 }}
+    # The Kubernetes API only, on a private address: the cluster service is 443 and the node is
+    # 6443. 0.0.0.0/0 on 443 would let this pod open HTTPS to the internet.
+    - to:
+        - ipBlock: { cidr: 10.0.0.0/8 }
+        - ipBlock: { cidr: 172.16.0.0/12 }
+        - ipBlock: { cidr: 192.168.0.0/16 }
+      ports: [{ protocol: TCP, port: 443 }, { protocol: TCP, port: 6443 }]
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -134,7 +140,7 @@ spec:
   egress:
     {{- include "opspilot.pod" (dict "name" "litellm" "ports" (list 4000)) | nindent 4 }}
 ---
-# Redis and Weaviate answer their clients and call nobody themselves.
+# Redis, the jobs Redis and Weaviate answer their clients and call nobody themselves.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -143,7 +149,17 @@ spec:
   podSelector: { matchLabels: { app: redis } }
   policyTypes: [Ingress]
   ingress:
-    {{- include "opspilot.from" (dict "pods" (list "api" "litellm") "ports" (list 6379)) | nindent 4 }}
+    {{- include "opspilot.from" (dict "pods" (list "litellm") "ports" (list 6379)) | nindent 4 }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-state
+spec:
+  podSelector: { matchLabels: { app: redis-state } }
+  policyTypes: [Ingress]
+  ingress:
+    {{- include "opspilot.from" (dict "pods" (list "api") "ports" (list 6379)) | nindent 4 }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

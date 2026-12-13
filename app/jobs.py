@@ -30,6 +30,8 @@ class Job(BaseModel):
     # While `waiting`: what a person is asked to approve, and the incident that waits for it.
     incident_id: str | None = None
     question: dict[str, Any] | None = None
+    # The API-key client that started it. Another client's key is told the job does not exist.
+    client: str = ""
 
 
 class JobStore:

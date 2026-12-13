@@ -1,4 +1,4 @@
-# ADR-0008: Redis as the cache shared by the api and LiteLLM
+# ADR-0008: Two Redis servers, one for replies and one for jobs
 
 - **Status:** Accepted
 - **Date:** 2026-12-11
@@ -21,16 +21,18 @@ must work when several copies of the api run.
 
 ## Decision
 
-Option 3. LiteLLM caches exact replies for 15 minutes. The api shares investigations by meaning
-([`app/shared.py`](../../app/shared.py), [`app/share_redis.py`](../../app/share_redis.py)), and
-never merges reports that name different services. Redis holds nothing that cannot be rebuilt, so
-it runs without persistence.
+Option 3. LiteLLM caches exact replies for 15 minutes, on its own Redis. The api shares
+investigations by meaning ([`app/shared.py`](../../app/shared.py),
+[`app/share_redis.py`](../../app/share_redis.py)), and never merges reports that name different
+services. Jobs, share claims and rate limits use a second Redis that does not evict a key before
+its TTL. The reply cache may: it is small and uses `allkeys-lru`. Neither server writes to disk.
 
 ## Consequences
 
 - A thousand equal reports cost one investigation.
 - If Redis is down, nothing breaks: LiteLLM calls the model, and each copy of the api shares in its
   own memory.
-- After a Redis restart both caches start empty.
+- After a restart of the reply cache, saved model replies are gone. Jobs stay until their TTL
+  unless their own Redis restarts.
 - Sharing by meaning can be wrong in both directions. The threshold and the "different services are
   never merged" rule are covered by tests ([`tests/test_shared.py`](../../tests/test_shared.py)).

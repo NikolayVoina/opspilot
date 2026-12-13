@@ -188,10 +188,12 @@ data "aws_iam_policy_document" "server" {
       "arn:aws:ecr:${local.region}:${local.account}:repository/charts/opspilot",
     ]
   }
+  # External Secrets assumes opspilot-external-secrets (below) to read opspilot/app.
+  # The instance role the api pod gets from the metadata address must not be able to.
   statement {
-    sid       = "ReadOurSecret"
-    actions   = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
-    resources = [data.aws_secretsmanager_secret.app.arn, data.aws_secretsmanager_secret.litellm_salt.arn]
+    sid       = "AssumeExternalSecrets"
+    actions   = ["sts:AssumeRole"]
+    resources = [aws_iam_role.external_secrets.arn]
   }
   statement {
     sid       = "SaveIncidents"
@@ -217,9 +219,12 @@ data "aws_iam_policy_document" "server" {
     }
   }
   statement {
-    sid       = "ListIncidents"
-    actions   = ["dynamodb:Query"]
-    resources = ["arn:aws:dynamodb:${local.region}:${local.account}:table/opspilot-incidents/index/newest"]
+    sid     = "ListIncidents"
+    actions = ["dynamodb:Query"]
+    resources = [
+      "arn:aws:dynamodb:${local.region}:${local.account}:table/opspilot-incidents/index/newest",
+      "arn:aws:dynamodb:${local.region}:${local.account}:table/opspilot-incidents/index/for_client",
+    ]
   }
 }
 
@@ -242,6 +247,70 @@ resource "aws_iam_role_policy_attachment" "ssm" {
 resource "aws_iam_instance_profile" "server" {
   name = "opspilot-server"
   role = aws_iam_role.server.name
+}
+
+# The only role that may read opspilot/app. External Secrets assumes it with an id that is not
+# in the instance metadata, so the api pod's credentials cannot. It also reads the LiteLLM salt,
+# because one SecretStore uses one identity for both.
+resource "random_id" "external_secrets" {
+  byte_length = 16
+}
+
+locals {
+  external_secrets_id = sensitive(random_id.external_secrets.hex)
+}
+
+data "aws_iam_policy_document" "external_secrets_trust" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "AWS"
+      identifiers = [aws_iam_role.server.arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "sts:ExternalId"
+      values   = [local.external_secrets_id]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "external_secrets" {
+  statement {
+    sid       = "ReadOurSecret"
+    actions   = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
+    resources = [data.aws_secretsmanager_secret.app.arn, data.aws_secretsmanager_secret.litellm_salt.arn]
+  }
+}
+
+resource "aws_iam_role" "external_secrets" {
+  name               = "opspilot-external-secrets"
+  assume_role_policy = data.aws_iam_policy_document.external_secrets_trust.json
+}
+
+resource "aws_iam_role_policy" "external_secrets" {
+  name   = "opspilot"
+  role   = aws_iam_role.external_secrets.id
+  policy = data.aws_iam_policy_document.external_secrets.json
+}
+
+# Writes the role and the external id onto the server, where deploy.sh passes them to Helm.
+# They are not in user-data: the api pod can read that from the metadata address.
+resource "terraform_data" "external_secrets_on_the_server" {
+  triggers_replace = [
+    aws_instance.server.id,
+    aws_iam_role.external_secrets.arn,
+    local.external_secrets_id,
+  ]
+
+  provisioner "local-exec" {
+    command = "${path.module}/push-eso-values.sh"
+    environment = {
+      INSTANCE_ID = aws_instance.server.id
+      ROLE_ARN    = aws_iam_role.external_secrets.arn
+      EXTERNAL_ID = local.external_secrets_id
+    }
+  }
 }
 
 # --- Server ------------------------------------------------------------------
@@ -279,8 +348,10 @@ resource "aws_instance" "server" {
     ])
   })
 
-  # Two hops, because External Secrets reads the secret from inside a pod.
-  # The app's own pods are kept away from this address by a NetworkPolicy.
+  # Two hops, so a pod can read instance credentials. network.yaml allows that for the api
+  # pod, which writes and reads the incident archive, and for LiteLLM when Bedrock is on.
+  # External Secrets runs in its own namespace and assumes opspilot-external-secrets.
+  # The instance role itself has no secretsmanager:GetSecretValue on opspilot/app.
   metadata_options {
     http_tokens                 = "required"
     http_put_response_hop_limit = 2

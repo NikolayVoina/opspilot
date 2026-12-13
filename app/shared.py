@@ -82,6 +82,8 @@ class Entry[T]:
     task: asyncio.Task[tuple[T, float]]
     expires: float
     callers: int = 1
+    # Whose work it is: the API-key client (app/auth.py). Work is never shared across clients.
+    scope: str = ""
 
 
 @dataclass
@@ -92,20 +94,26 @@ class SharedWork[T]:
     limit: int = 200
     redis: RedisShare[T] | None = None
 
-    async def run(self, text: str, work: Callable[[], Awaitable[T]]) -> tuple[T, int]:
-        """The result, and how many callers have shared it so far."""
+    async def run(
+        self, text: str, work: Callable[[], Awaitable[T]], scope: str = ""
+    ) -> tuple[T, int]:
+        """The result, and how many callers have shared it so far.
+
+        Only callers with the same `scope` share: one client never gets another client's result.
+        """
         key = normalize(text)
-        entry = self.find(key)
+        entry = self.find(key, scope=scope)
         if entry is None:
             vector = await asyncio.to_thread(embed_or_nothing, key)
             # From here to the append nothing awaits, so two callers cannot both start the work.
-            entry = self.find(key, vector)
+            entry = self.find(key, vector, scope)
             if entry is None:
                 entry = Entry(
                     key,
                     vector,
-                    asyncio.create_task(self.start(key, vector, work)),
+                    asyncio.create_task(self.start(key, vector, work, scope)),
                     time.monotonic() + self.seconds,
+                    scope=scope,
                 )
                 self.entries = [*self.entries[-self.limit + 1 :], entry]
                 entry.task.add_done_callback(partial(self.finished, entry))
@@ -118,20 +126,21 @@ class SharedWork[T]:
         return result, entry.callers
 
     async def start(
-        self, key: str, vector: np.ndarray, work: Callable[[], Awaitable[T]]
+        self, key: str, vector: np.ndarray, work: Callable[[], Awaitable[T]], scope: str = ""
     ) -> tuple[T, float]:
         if self.redis:
-            return await self.redis.run(key, vector, work)
+            return await self.redis.scoped(scope).run(key, vector, work)
         result = await work()
         return result, self.seconds if self.keep(result) else 0
 
-    def find(self, key: str, vector: np.ndarray | None = None) -> Entry[T] | None:
+    def find(self, key: str, vector: np.ndarray | None = None, scope: str = "") -> Entry[T] | None:
         now = time.monotonic()
         # A running entry never expires, or a slow investigation would be started twice.
         self.entries = [e for e in self.entries if e.expires > now or not e.task.done()]
+        mine = [e for e in self.entries if e.scope == scope]
         if vector is None:
-            return next((e for e in self.entries if e.text == key), None)
-        found: Entry[T] | None = closest(self.entries, key, vector)
+            return next((e for e in mine if e.text == key), None)
+        found: Entry[T] | None = closest(mine, key, vector)
         return found
 
     def finished(self, entry: Entry[T], task: asyncio.Task[tuple[T, float]]) -> None:

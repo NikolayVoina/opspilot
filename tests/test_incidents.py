@@ -52,6 +52,24 @@ def test_pages_go_back_in_time_without_gaps(database):
     assert asyncio.run(scenario()) == [f"i{n:02}" for n in reversed(range(25))]
 
 
+def test_one_client_does_not_see_anothers_incidents(database):
+    async def scenario():
+        async with open_store() as store:
+            await store.save("a", "alpha's", {"n": 1}, client="alpha")
+            await store.save("b", "beta's", {"n": 2}, client="beta")
+            await store.save("old", "from before", {"n": 0}, client="")
+            listed, _ = await store.newest(20, client="alpha")
+            hidden = await store.load("b", "alpha")
+            own = await store.load("b", "beta")
+            nobody = await store.newest(20, client="anonymous")
+            return [r.id for r in listed], hidden, own, [r.id for r in nobody[0]]
+
+    ids, hidden, own, anonymous = asyncio.run(scenario())
+    assert ids == ["a"]
+    assert hidden is None and own == {"n": 2}
+    assert anonymous == []
+
+
 def test_a_report_comes_back_as_saved(database):
     async def scenario():
         async with open_store() as store:
@@ -69,18 +87,27 @@ def test_the_newest_page_uses_the_index(database):
     with database.begin() as db:
         db.execute(
             text(
-                "INSERT INTO incidents SELECT n::text, now() - n * interval '1 minute', 'x', '{}'"
+                "INSERT INTO incidents (id, created_at, description, report, client)"
+                " SELECT n::text, now() - n * interval '1 minute', 'x', '{}',"
+                # 'demo' is only the oldest rows. A scan of the newest index would read the
+                # whole table to find them; the client index does not.
+                " CASE WHEN n > 19979 THEN 'demo' ELSE 'other' END"
                 " FROM generate_series(1, 20000) n"
             )
         )
         db.execute(text("ANALYZE incidents"))
-        plan = "\n".join(
-            r[0]
-            for r in db.execute(
-                text(
-                    "EXPLAIN SELECT id FROM incidents WHERE (created_at, id) < (now(), 'x')"
-                    " ORDER BY created_at DESC, id DESC LIMIT 21"
-                )
-            )
+
+        def plan(sql: str) -> str:
+            return "\n".join(r[0] for r in db.execute(text(sql)))
+
+        every = plan(
+            "EXPLAIN SELECT id FROM incidents WHERE (created_at, id) < (now(), 'x')"
+            " ORDER BY created_at DESC, id DESC LIMIT 21"
         )
-    assert "incidents_newest" in plan and "Seq Scan" not in plan
+        one_client = plan(
+            "EXPLAIN SELECT id FROM incidents WHERE client = 'demo'"
+            " AND (created_at, id) < (now(), 'x')"
+            " ORDER BY created_at DESC, id DESC LIMIT 21"
+        )
+    assert "incidents_newest" in every and "Seq Scan" not in every
+    assert "incidents_by_client" in one_client and "Seq Scan" not in one_client

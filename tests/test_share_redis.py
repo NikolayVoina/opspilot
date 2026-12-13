@@ -47,6 +47,19 @@ def test_copies_share_one_run():
     assert run(scenario) == ({"report 1"}, 1)
 
 
+def test_copies_share_only_inside_one_client():
+    async def scenario(redis):
+        copies, a, b = [copy_of_the_api(redis) for _ in range(2)], Work(seconds=0.2), Work()
+        await asyncio.gather(
+            copies[0].run("payment down", a, scope="team-a"),
+            copies[1].run("payment is broken", a, scope="team-a"),
+            copies[1].run("payment down", b, scope="team-b"),
+        )
+        return a.runs, b.runs
+
+    assert run(scenario) == (1, 1)
+
+
 def test_a_result_survives_a_restart():
     async def scenario(redis):
         work = Work()

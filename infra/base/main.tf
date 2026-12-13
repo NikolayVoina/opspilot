@@ -106,10 +106,24 @@ resource "aws_dynamodb_table" "incidents" {
     type = "S"
   }
 
+  attribute {
+    name = "client"
+    type = "S"
+  }
+
   # The newest incidents without reading the whole table
   global_secondary_index {
     name               = "newest"
     hash_key           = "month"
+    range_key          = "place"
+    projection_type    = "INCLUDE"
+    non_key_attributes = ["created_at", "description"]
+  }
+
+  # One API-key client's incidents, without reading another client's pages.
+  global_secondary_index {
+    name               = "for_client"
+    hash_key           = "client"
     range_key          = "place"
     projection_type    = "INCLUDE"
     non_key_attributes = ["created_at", "description"]

@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app import main
-from app.archive import Archive, copy_waiting, keep_copying
+from app import main, telemetry
+from app.archive import Archive, copy_waiting, keep_copying, shutdown_copying
 from app.incidents import open_store
 from tests.test_incidents import database  # noqa: F401
 
@@ -61,8 +61,7 @@ def test_an_outage_of_dynamodb_loses_nothing(database):  # noqa: F811
             table.broken = True
             # Not English on purpose: reports must survive storage in any language.
             await store.save("i1", "оплата", {"report": "упал под"})
-            with pytest.raises(OSError):
-                await copy_waiting(store, Archive(table))
+            await copy_waiting(store, Archive(table))
             waiting = len(await store.not_archived())
             table.broken = False
             await copy_waiting(store, Archive(table))
@@ -90,6 +89,57 @@ def test_a_new_incident_is_copied_at_once(database):  # noqa: F811
     assert list(table.items) == ["i1"]
 
 
+def test_one_failed_row_does_not_block_the_next(database):  # noqa: F811
+    class Selective(FakeTable):
+        def __init__(self):
+            super().__init__()
+            self.refuse = {"bad"}
+
+        def put_item(self, Item):
+            if Item["incident_id"] in self.refuse:
+                raise OSError("item is too large")
+            super().put_item(Item)
+
+    table = Selective()
+    hour_ago = datetime.now(UTC) - timedelta(hours=1)
+
+    async def scenario():
+        async with open_store() as store:
+            await store.save("bad", "old", {"report": "no"}, hour_ago, client="alpha")
+            await store.save("good", "new", {"report": "yes"}, client="alpha")
+            await copy_waiting(store, Archive(table))
+            held = [row.id for row in await store.not_archived()]
+            age = telemetry.UNARCHIVED_AGE._value.get()
+            table.refuse = set()
+            await copy_waiting(store, Archive(table))
+            left = [row.id for row in await store.not_archived()]
+            return held, age, left, telemetry.UNARCHIVED_AGE._value.get()
+
+    held, age, left, cleared = asyncio.run(scenario())
+    assert held == ["bad"]
+    assert age >= 3000
+    assert left == [] and cleared == 0
+    assert set(table.items) == {"bad", "good"}
+
+
+def test_shutdown_copies_what_is_still_waiting(database):  # noqa: F811
+    table = FakeTable()
+
+    async def scenario():
+        async with open_store() as store:
+            table.broken = True
+            archive = Archive(table)
+            task = asyncio.create_task(keep_copying(store, archive, seconds=3600))
+            await store.save("i1", "оплата", {"report": "x"})
+            await asyncio.sleep(0.05)
+            table.broken = False
+            await shutdown_copying(task, store, archive)
+            return [row.id for row in await store.not_archived()]
+
+    assert asyncio.run(scenario()) == []
+    assert "i1" in table.items
+
+
 def test_a_new_server_finds_an_old_incident():
     archive = Archive(FakeTable())
     report = {
@@ -101,11 +151,11 @@ def test_a_new_server_finds_an_old_incident():
     }
     archive.save("i1", datetime.now(UTC), "оплата", report)
 
-    async def nothing(incident_id):
+    async def nothing(incident_id, client=None):
         return None
 
     state = SimpleNamespace(store=SimpleNamespace(load=nothing), archive=archive)
-    request = SimpleNamespace(app=SimpleNamespace(state=state))
+    request = SimpleNamespace(app=SimpleNamespace(state=state), state=SimpleNamespace(client=""))
     assert asyncio.run(main.saved_incident("i1", request)).report == "упал под"
     page = asyncio.run(main.archived_incidents(request, limit=20, before=None))
     assert [i.incident_id for i in page.incidents] == ["i1"]

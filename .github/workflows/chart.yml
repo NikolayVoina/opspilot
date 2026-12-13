@@ -135,8 +135,9 @@ jobs:
               assert error.code == 401, error.code
 
           assert Redis.from_url(os.environ["REDIS_URL"]).ping()
+          # The jobs Redis. The reply cache is another server, and this pod cannot reach it.
           try:
-              Redis(host="redis", socket_timeout=5).ping()
+              Redis(host="redis-state", socket_timeout=5).ping()
               raise SystemExit("Redis answered without the password")
           except AuthenticationError:
               pass

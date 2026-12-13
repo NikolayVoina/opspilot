@@ -1,5 +1,6 @@
 {{- if .Values.externalSecrets.enabled }}
-# Copies the keys from AWS Secrets Manager, using the server's own AWS role.
+# Copies the keys from AWS Secrets Manager. On the server this assumes opspilot-external-secrets,
+# not the instance role the api pod reads from the metadata address.
 apiVersion: external-secrets.io/v1
 kind: SecretStore
 metadata:
@@ -9,6 +10,12 @@ spec:
     aws:
       service: SecretsManager
       region: {{ .Values.region }}
+      {{- if .Values.externalSecrets.roleArn }}
+      # Not the instance role the api reads from the metadata address. That role cannot
+      # GetSecretValue on opspilot/app; this one can, and only with the external id.
+      role: {{ .Values.externalSecrets.roleArn | quote }}
+      externalID: {{ .Values.externalSecrets.externalId | quote }}
+      {{- end }}
 ---
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
@@ -40,7 +47,9 @@ spec:
     requests: { cpu: 50m, memory: 256Mi }
     limits: { memory: 512Mi }
 ---
-# A cache, so nothing is written to disk: after a restart it is simply empty.
+# Two Redis servers, both without a disk. `redis` is LiteLLM's reply cache: small, and allkeys-lru
+# may drop any key. `redis-state` holds jobs, share claims and rate limits, and does not drop a key
+# before its TTL, so a full cache or a restart of the cache does not drop an approval.
 apiVersion: v1
 kind: Service
 metadata:
@@ -73,6 +82,40 @@ spec:
           resources:
             requests: { cpu: 20m, memory: 32Mi }
             limits: { memory: 128Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-state
+spec:
+  selector: { app: redis-state }
+  ports: [{ port: 6379 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-state
+spec:
+  selector: { matchLabels: { app: redis-state } }
+  template:
+    metadata: { labels: { app: redis-state } }
+    spec:
+      {{- include "opspilot.podSecurity" . | nindent 6 }}
+      containers:
+        - name: redis
+          image: {{ .Values.redisImage }}
+          {{- include "opspilot.containerSecurity" . | nindent 10 }}
+          # noeviction: a full memory returns an error instead of deleting a job before its TTL.
+          # 256mb is this server's budget, not the 64mb shared with the reply cache.
+          args: [redis-server, --save, "", --appendonly, "no", --maxmemory, 256mb, --maxmemory-policy, noeviction,
+                 --requirepass, $(REDIS_PASSWORD)]
+          env:
+            - name: REDIS_PASSWORD
+              {{- include "opspilot.internalKey" "redis" | nindent 14 }}
+          {{- include "opspilot.tcpProbes" (dict "port" 6379 "startup" 12) | nindent 10 }}
+          resources:
+            requests: { cpu: 20m, memory: 64Mi }
+            limits: { memory: 512Mi }
 ---
 apiVersion: v1
 kind: Service

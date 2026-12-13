@@ -39,9 +39,18 @@ incidents = Table(
     Column("report", JSON, nullable=False),
     # Whether app/archive.py has copied it to cold storage
     Column("archived", Boolean, nullable=False, server_default=false()),
+    # The API-key client that asked (app/auth.py). Empty only for rows from before this column.
+    Column("client", Text, nullable=False, server_default=""),
 )
 # The id settles the order of incidents from the same moment, so a page never repeats or skips one.
 Index("incidents_newest", incidents.c.created_at.desc(), incidents.c.id.desc())
+# The list a client sees. The client is the first column, so one client's page does not read another's.
+Index(
+    "incidents_by_client",
+    incidents.c.client,
+    incidents.c.created_at.desc(),
+    incidents.c.id.desc(),
+)
 Index(
     "incidents_not_archived",
     incidents.c.created_at,
@@ -79,20 +88,31 @@ class IncidentStore:
         self.saved = asyncio.Event()
 
     async def save(
-        self, incident_id: str, description: str, report: dict[str, Any], at: datetime | None = None
+        self,
+        incident_id: str,
+        description: str,
+        report: dict[str, Any],
+        at: datetime | None = None,
+        client: str = "",
     ) -> None:
         row = {
             "id": incident_id,
             "created_at": at or datetime.now(UTC),
             "description": description,
             "report": report,
+            "client": client,
         }
         async with self.engine.begin() as db:
             await db.execute(insert(incidents).values(row))
         self.saved.set()
 
     async def restore(
-        self, incident_id: str, created_at: datetime, description: str, report: dict[str, Any]
+        self,
+        incident_id: str,
+        created_at: datetime,
+        description: str,
+        report: dict[str, Any],
+        client: str = "",
     ) -> bool:
         """Puts back an incident that the archive already has. False when it was here already."""
         row = {
@@ -101,6 +121,7 @@ class IncidentStore:
             "description": description,
             "report": report,
             "archived": True,
+            "client": client,
         }
         try:
             async with self.engine.begin() as db:
@@ -121,17 +142,25 @@ class IncidentStore:
         async with self.engine.begin() as db:
             await db.execute(change)
 
-    async def load(self, incident_id: str) -> dict[str, Any] | None:
+    async def load(self, incident_id: str, client: str | None = None) -> dict[str, Any] | None:
+        """`client` set: only that API-key client's row. None: any row, for the restore path."""
         query = select(incidents.c.report).where(incidents.c.id == incident_id)
+        if client is not None:
+            query = query.where(incidents.c.client == client)
         async with self.engine.connect() as db:
             return (await db.execute(query)).scalar_one_or_none()
 
     async def newest(
-        self, limit: int, before: str | None = None
+        self, limit: int, before: str | None = None, client: str | None = None
     ) -> tuple[list[Row[*tuple[Any, ...]]], str | None]:
-        """One page, and the cursor of the next page if there is one."""
+        """One page, and the cursor of the next page if there is one.
+
+        `client` set: only that API-key client's incidents. None: every row, for the restore path.
+        """
         order = (incidents.c.created_at.desc(), incidents.c.id.desc())
         query = select(incidents.c.id, incidents.c.created_at, incidents.c.description)
+        if client is not None:
+            query = query.where(incidents.c.client == client)
         if before:
             place = tuple_(incidents.c.created_at, incidents.c.id)
             query = query.where(place < tuple_(*from_cursor(before)))

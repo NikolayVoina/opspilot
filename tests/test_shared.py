@@ -73,6 +73,19 @@ def test_different_problems_are_not_shared():
     assert asyncio.run(scenario()) == 4
 
 
+def test_two_clients_never_share_a_report():
+    async def scenario():
+        pool, a, b = SharedWork(60), Work(), Work()
+        await asyncio.gather(
+            pool.run("payment down", a, scope="team-a"),
+            pool.run("payment down", b, scope="team-b"),
+        )
+        await pool.run("payment is broken", a, scope="team-a")  # team-a's own report again
+        return a.runs, b.runs
+
+    assert asyncio.run(scenario()) == (1, 1)
+
+
 @pytest.mark.parametrize(
     "a, b, same",
     [
@@ -148,14 +161,21 @@ class FakeGraph:
 class FakeStore:
     def __init__(self):
         self.saved = {}
+        self.owners = {}
 
-    async def save(self, incident_id, description, report):
+    async def save(self, incident_id, description, report, client=""):
         self.saved[incident_id] = report
+        self.owners[incident_id] = client
 
-    async def load(self, incident_id):
-        return self.saved.get(incident_id)
+    async def load(self, incident_id, client=None):
+        report = self.saved.get(incident_id)
+        if report is None:
+            return None
+        if client is not None and self.owners.get(incident_id, "") != client:
+            return None
+        return report
 
-    async def newest(self, limit, before=None):
+    async def newest(self, limit, before=None, client=None):
         from_cursor(before) if before else None
         return [], None
 
