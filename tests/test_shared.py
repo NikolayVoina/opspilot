@@ -4,9 +4,12 @@ from types import SimpleNamespace
 import httpx
 import numpy as np
 import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import StaticPool
 
 from app import main, shared
-from app.incidents import from_cursor
+from app.approvals import ApprovalStore
+from app.incidents import from_cursor, metadata
 from app.shared import SharedWork, same_names
 
 AXES = ["payment", "login", "crash"]
@@ -180,16 +183,28 @@ class FakeStore:
         return [], None
 
 
-def api(graph, store, scenario):
+def api(graph, store, scenario, approvals=None):
+    """Runs `scenario` against the app with these parts. Approvals default to a database in memory."""
+
     async def go():
         main.app.state.graph = graph
         main.app.state.store = store
         main.app.state.archive = None
         main.app.state.redis = None
         main.app.state.incidents = main.shared_incidents()
+        engine = None
+        if approvals is None:
+            engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+            async with engine.begin() as db:
+                await db.run_sync(metadata.create_all)
+        main.app.state.approvals = approvals or ApprovalStore(engine)
         transport = httpx.ASGITransport(app=main.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
-            return await scenario(http)
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+                return await scenario(http)
+        finally:
+            if engine is not None:
+                await engine.dispose()
 
     return asyncio.run(go())
 

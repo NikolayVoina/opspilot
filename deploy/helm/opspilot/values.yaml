@@ -41,6 +41,14 @@ saltSecret: opspilot/litellm-salt   # made by infra/base, one plain string
 cnpgNamespace: cnpg-system
 # The DynamoDB table that keeps incidents after the server is gone
 incidentTable: opspilot-incidents
+# The fast prompt-injection classifier in front of the Guard's LLM judge (README, "Two layers
+# against attacks"). "off" (quoted: YAML reads a bare off as false), "shadow" or "enforce".
+# The way on is "shadow" first: it reads every message, its opinion is counted next to the judge's
+# (opspilot_guard_verdicts_total), and only the judge decides. "enforce" is allowed only while the
+# eval gate measures enforcing too (ATTACK_CLASSIFIER_MODE in .github/workflows/eval.yml);
+# tests/test_guardrails.py checks that. Not "off" also gives the api room for the model.
+attackClassifier:
+  mode: "off"
 redisImage: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
 # Where the diagnostics agent looks: `kubernetes` reads the namespace below,
 # `fixtures` reads the made-up cluster in fixtures/cluster.json.

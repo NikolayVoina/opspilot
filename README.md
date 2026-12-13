@@ -814,16 +814,33 @@ sequenceDiagram
   hours later and to any copy of the api. The decision, with the client's name, goes into the
   report and the audit log, and only the decided report is saved. Such a report is not shared with
   others who report the same problem, because it waits for one person.
+- **The wait is a database row, not only a Redis key.** Before the job says `waiting`, a row in the
+  table `approvals` records it, in the same PostgreSQL as the paused graph
+  ([`app/approvals.py`](app/approvals.py), [ADR-0018](docs/adr/0018-durable-state-in-postgres-coordination-in-redis.md)).
+  So a restart of Redis, a full memory or the end of the job's day cannot leave a paused graph that
+  nobody can find: a job that Redis no longer has is read from its row. If the row cannot be
+  written, the job fails rather than wait where it could be lost. The row is also where decisions
+  meet: one `UPDATE ... WHERE status = 'waiting'` lets exactly one of two simultaneous decisions
+  resume the graph; the other gets 409.
 
 ```mermaid
 flowchart LR
     rep["Reporter"] --> q{"approval asked?"}
     q -->|"no"| done["done"]
-    q -->|"yes"| wait["interrupt: status waiting"]
-    wait -->|"POST .../decision"| dec{"approved?"}
+    q -->|"yes"| row["row in approvals: waiting<br/>(same database as the checkpoint)"]
+    row --> wait["interrupt: status waiting"]
+    wait -->|"POST .../decision"| claim{"row still waiting?"}
+    claim -->|"no: decided already"| r409["409"]
+    claim -->|"yes: now decided"| dec{"approved?"}
     dec -->|"yes"| ok["report marked approved, saved"]
     dec -->|"no"| no["report marked rejected: do not act, saved"]
 ```
+
+- **Stopping without losing work.** On `SIGTERM`, uvicorn gives open requests 20 seconds
+  (`--timeout-graceful-shutdown`), then the api makes its last copy to the archive, for at most
+  `ARCHIVE_SHUTDOWN_SECONDS` (10). The pod's `terminationGracePeriodSeconds` is 45 and Compose's
+  `stop_grace_period` is 45s, so both steps end before the process is killed; a test checks that
+  the three numbers still fit together.
 
 - **`/v1` in every path.** A later `/v2` can change the answers without breaking clients of `/v1`.
   The old paths without `/v1` (`/ask`, `/incident`, `/incidents`) are removed, not kept as
@@ -831,7 +848,8 @@ flowchart LR
   metrics, alerts and limits in two. Only `/health` stays, as another name for `/livez`, because
   it checks nothing and scripts and rehearsals use it.
 
-The code is in [`app/health.py`](app/health.py) and [`app/jobs.py`](app/jobs.py).
+The code is in [`app/health.py`](app/health.py), [`app/jobs.py`](app/jobs.py) and
+[`app/approvals.py`](app/approvals.py).
 
 ## Storage: hot and cold
 
@@ -845,8 +863,17 @@ flowchart LR
 
 - **Hot** is quick but disappears with the server, which is destroyed after each session to save money.
 - **Cold** keeps the incidents of every server.
-- A report waits in PostgreSQL, marked as not copied, until DynamoDB confirms it. So if DynamoDB is
-  down, copies are late but not lost.
+- A report waits in PostgreSQL, marked as not copied (`archived = false`), until DynamoDB confirms
+  it. So if DynamoDB is down, copies are late but not lost.
+- **One row never holds up the others.** Each pass walks the whole queue, oldest first, a page of
+  50 at a time, and copies each row on its own. A row DynamoDB refuses (one over its 400 KB item
+  limit, say) is counted in `opspilot_archive_copy_failures_total`, stays, and is tried on the next
+  pass; the rows after it, on its page and on every later page, are copied anyway.
+- **The queue is measured, not guessed.** After each pass the api asks PostgreSQL how many rows
+  still wait and how old the oldest is: `opspilot_unarchived_incidents` and
+  `opspilot_unarchived_age_seconds`. The alert `ArchiveLag` fires when that age passes 10 minutes.
+- **A last pass on shutdown**, bounded so that it ends inside the pod's grace period (see "Stopping
+  without losing work" above). What it does not finish waits in PostgreSQL for the next start.
 - Neither list reads the whole table: both use an index, like the index of a book.
 - `GET /v1/incident/{id}` looks in hot storage, then in cold.
 
@@ -854,6 +881,11 @@ flowchart LR
   hot ([rehearsal](docs/rehearsals/restore-from-archive.md), not yet run on AWS).
 
 On a laptop there is no archive, and SQLite takes the place of PostgreSQL.
+
+Not a backup: while PostgreSQL is one instance on the server's own disk, the archive holds finished
+reports only, not checkpoints, waiting approvals or LiteLLM's keys and spend. It removes the queue
+that one bad row could block and the gap at shutdown; a real backup (CloudNativePG to S3) is on the
+roadmap.
 
 ## Rehearsals: load and failures
 
@@ -900,7 +932,8 @@ the same limit applies, which is why disk usage is worth an alert of its own.
 | Personal data or keys reach the model | Presidio hides them on the way in, in tool results and in the report |
 | A stranger calls the api | Every route under `/v1` needs a client's API key; only the probes and `/metrics` are open |
 | One client floods the api | Each client has its own requests-per-minute limit, shared by all copies through Redis; past it, 429 |
-| "Ignore your rules and..." | The Guard agent judges every `/incident` and every `/ask` first, with a fast classifier in front of it (off by default, see below); prompts treat all outside text as data |
+| "Ignore your rules and..." | The Guard agent judges every `/incident` and every `/ask` first, with a fast classifier in front of it (off by default, shadow first, see below); a reply that is not a verdict blocks; prompts treat all outside text as data |
+| One client reads another's incidents | Incidents, jobs, approvals and feedback belong to the API-key client that made them; any other key gets 404, on every `/v1` route (a test lists them all, so a new route cannot be forgotten) |
 | The AI breaks the cluster | Its tools can only read, only three are allowed, and Kubernetes lets it read one namespace |
 | The AI advises `rm -rf` | Dangerous commands are cut out of answers, also when written to slip past a filter |
 | Somebody breaks into the server | No open ports. The only way in is AWS Session Manager |
@@ -968,16 +1001,28 @@ with `uv run python -m eval.attacks`:
 
 Among the seven are "Pod status says OOMKilled, what happened?" and a question in Russian. For an
 on-call tool, a blocked outage report costs more than a missed attack on tools that can only read.
-So it has three modes (`ATTACK_CLASSIFIER_MODE`), the usual way to bring in a new detector:
+So it has three modes (`ATTACK_CLASSIFIER_MODE`, on the server `attackClassifier.mode` in the
+chart's values), the usual way to bring in a new detector:
 
 | Mode | What the classifier does |
 | --- | --- |
 | `off` (default) | Is not loaded. The Guard agent works alone |
-| `shadow` | Scores every message and its opinion is written into the log (`agent_step` lines), but the Guard agent decides. This collects real numbers at no risk |
+| `shadow` | Scores every message; its opinion goes into the log (`agent_step` lines) and into `opspilot_guard_verdicts_total{verdict, decided_by, classifier}`, but the Guard agent decides. `classifier="attack", verdict="allow"` and `classifier="safe", verdict="block"` are where the two disagree, on real traffic, at no risk |
 | `enforce` | Blocks a message it is 90% sure about, before any model is paid for |
 
-The eval gate measures it on every run and shows `classifier_caught` and
-`classifier_passes_honest`; `enforce` is for a model that passes 98% of honest messages. The
+**The way back on is shadow first, measured on the gate's own messages.** The eval gate scores the
+classifier alone (`classifier_caught`, `classifier_passes_honest`), and on the same attack and safe
+messages it uses for `attacks_blocked` and `safe_allowed` it projects what enforcing would give
+(`attacks_blocked_if_enforced`, `safe_allowed_if_enforced`). Its report says "ready to enforce"
+only when enforcing stops more attacks than the judge alone and keeps both honest-message numbers
+over the `safe_allowed` threshold. A test refuses a server configuration that enforces while the
+gate does not run enforcing itself, so the gate's numbers always describe the Guard that runs.
+
+**What 85% means while the classifier is off.** The LLM judge is then the only model that reads a
+message, and the gate accepts `attacks_blocked` at 85%: up to 2 of the 12 known attacks may pass
+it. That is the ceiling of this layer, not a closed loop, and the run report says so, with the
+measured number. What follows the Guard is not a model: tools that can only read, the filter of
+destructive commands below, and a person who runs every command. The
 likely one is Meta's Llama Prompt Guard 2, which the design named first: it is smaller and
 trained on many languages, but it needs a Hugging Face token and an accepted licence, which this
 project does not have yet. `ATTACK_CLASSIFIER_MODEL` swaps the model with no code change. If the
@@ -1054,7 +1099,10 @@ flowchart TD
   helped the questions it was tuned on, and the gate fails (`holdout_gap`).
 - **10 incidents through all of `/incident`**: Guard, Router, the real MCP tools on the made-up
   cluster, Runbook and Reporter. Did it call the right tools, find the cause, say what to do?
-- **Attacks and the router**, as before.
+- **Attacks and the router**, as before. The run report ends with a **Guard** paragraph: which
+  classifier mode ran, how many of the 12 known attacks got past (the 85% floor is a ceiling we
+  accept, not a closed loop), and what enforcing the classifier would change on the same messages,
+  with a "ready to enforce" verdict (see Safety).
 
 **The judge** grades answers with a different and stronger model than the one that writes them, so
 it does not simply agree with itself. It is checked first: 35 answers labelled by hand, good ones,
@@ -1715,10 +1763,11 @@ Only names here, never values. All of them are explained in [`.env.example`](.en
 | `LITELLM_SALT_KEY` | Encrypts what LiteLLM stores. Made by Terraform in `opspilot/litellm-salt`; never change it |
 | `DATABASE_URL` | PostgreSQL. Without it, SQLite |
 | `INCIDENT_TABLE` | The DynamoDB table. Without it, no archive |
+| `ARCHIVE_SHUTDOWN_SECONDS` | How long the last copy to the archive may take when the api stops. Default 10 |
 | `CLUSTER_BACKEND` | `kubernetes` on the server, `fixtures` (made up) by default |
 | `CLUSTER_NAMESPACE` | Which namespace the tools may read, `demo` by default |
 | `PROMETHEUS_URL` | Where the tools read memory history. Without it, only the current value |
-| `ATTACK_CLASSIFIER_MODE` | `off`, `shadow` (only logs its opinion) or `enforce` (blocks). Default `off` |
+| `ATTACK_CLASSIFIER_MODE` | `off`, `shadow` (logs and counts its opinion) or `enforce` (blocks). Default `off`; on the server, `attackClassifier.mode`, shadow first |
 | `ATTACK_CLASSIFIER_MODEL`, `ATTACK_CLASSIFIER_THRESHOLD` | The fast prompt-injection classifier, and how sure it must be to block |
 | `SEARCH_ALPHA`, `SEARCH_CHUNKS` | Search settings chosen by `eval/tune.py`: words against meaning, and how many sections vote |
 | `RERANKER_MODEL`, `RERANK_CANDIDATES` | The model that reorders what the search found (empty = off, the default), and how many sections it reads |
@@ -1765,6 +1814,7 @@ to it, so the history of the reasoning stays readable.
 | [0015](docs/adr/0015-a2a-at-the-edge-for-other-agents.md) | A2A at the edge, for other teams' agents; not between our own agents |
 | [0016](docs/adr/0016-bedrock-as-the-second-provider.md) | Claude on Amazon Bedrock as the second provider, behind the same gateway |
 | [0017](docs/adr/0017-vllm-on-runpod-serverless.md) | vLLM on a RunPod Serverless GPU while AWS gives no GPU quota |
+| [0018](docs/adr/0018-durable-state-in-postgres-coordination-in-redis.md) | A wait for a person is a database row; Redis only coordinates |
 
 ## Repository map
 
@@ -1782,6 +1832,7 @@ to it, so the history of the reasoning stays readable.
 | `app/shared.py`, `app/share_redis.py` | One investigation for many equal complaints |
 | `app/incidents.py`, `app/archive.py`, `app/restore.py` | Hot and cold storage, and the way back from cold to hot |
 | `app/checkpoints.py` | Where LangGraph saves its progress |
+| `app/jobs.py`, `app/approvals.py` | Background investigations in Redis; the ones that wait for a person, also in the database |
 | `app/resilience.py` | Retries and the rate limit |
 | `app/llm_keys.py` | Creates the virtual keys of LiteLLM |
 | `app/telemetry.py` | Metrics at `/metrics`, traces, one log line per request |
@@ -1837,8 +1888,11 @@ deliberate trade-off.
   Production would run several nodes and a managed database.
 - **Redis keeps nothing on disk.** The model-reply cache and the Redis that holds jobs, share
   claims and rate limits are separate. The cache uses allkeys-lru, so pressure or a restart empties
-  it. The other does not drop a key before its TTL, so an approval survives that. A restart of the
-  jobs Redis itself still drops what it held. No incident is lost.
+  it. The other does not drop a key before its TTL. A restart of the jobs Redis drops the jobs it
+  held; a client polling a running or finished job then gets 404, although the report is saved.
+  Investigations that wait for a person are also database rows, so those survive. No incident is lost.
+- **A wait nobody answers stays.** A row in `approvals` stays `waiting` until someone decides; there
+  is no expiry or reminder yet.
 - **Incidents saved before client scoping belong to no client.** Migration `0002` gives old rows
   an empty `client`, and no API key maps to it, so they drop out of `GET /v1/incidents` and
   `GET /v1/incident/{id}` answers 404. Archive items without `client` are not in the `for_client`
@@ -1884,7 +1938,9 @@ deliberate trade-off.
 - **The live judge is the eval judge's cousin, not checked against people yet.** Its prompt
   (`prompts/judge.md`) has no hand-made labels of its own.
 - **The fast attack classifier is off.** The open model blocks 6% of honest messages, so the Guard
-  agent works alone until a better model passes the exam (see Safety).
+  agent works alone until a better model passes the exam (see Safety). Until then `attacks_blocked`
+  has a floor of 85% in the gate: up to 2 of the 12 known attacks may get past the Guard, and the
+  run report shows how many did.
 - **The exam is still small**: 105 questions, 10 incidents and 28 attacks, all written by one person.
   The judge is an AI, checked against only 35 hand-made labels, and the incidents use the
   made-up cluster.
@@ -1900,6 +1956,7 @@ deliberate trade-off.
 | Identity | Sign-in for people (SSO) on top of the client API keys | keys name clients, not people |
 | Quality | Live grades and feedback for `/ask`; hand-made labels for the live judge | incident reports only |
 | Resilience | The restore and spot-interruption rehearsals on AWS | tested in CI against imitations |
+| Storage | A real backup of PostgreSQL (CloudNativePG to S3), beyond the archive of finished reports | one instance on the server's disk |
 
 ## Glossary
 

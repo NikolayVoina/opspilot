@@ -27,6 +27,7 @@ gets the status "Superseded by ADR-NNNN".
 | [0015](0015-a2a-at-the-edge-for-other-agents.md) | A2A at the edge, for other teams' agents; not between our own agents | Accepted |
 | [0016](0016-bedrock-as-the-second-provider.md) | Claude on Amazon Bedrock as the second provider, behind the same gateway | Accepted, not yet run on AWS |
 | [0017](0017-vllm-on-runpod-serverless.md) | vLLM on a RunPod Serverless GPU while AWS gives no GPU quota | Accepted, applied |
+| [0018](0018-durable-state-in-postgres-coordination-in-redis.md) | A wait for a person is a database row; Redis only coordinates | Accepted |
 
 To add one: copy the template, take the next number, fill it in, add a row here, and send it in the
 same pull request as the change it explains.

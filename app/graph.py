@@ -15,6 +15,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from app import telemetry
 from app.citations import format_context
 from app.guardrails import (
     GuardVerdict,
@@ -175,23 +176,37 @@ async def structured[T: BaseModel](chat: Chat, system: Prompt, user: str, schema
         return schema.model_validate_json(reply.content or "")
 
 
+def counted(verdict: GuardVerdict, decided_by: str, classifier: str) -> GuardVerdict:
+    telemetry.GUARD_VERDICTS.labels(
+        verdict=verdict.verdict, decided_by=decided_by, classifier=classifier
+    ).inc()
+    return verdict
+
+
 async def judge_message(chat: Chat, description: str) -> GuardVerdict:
     """Two layers. A small classifier spots plain prompt injection in milliseconds and for free;
     the LLM judge reads what it lets through, and also knows the other kinds of misuse.
 
-    The classifier blocks only in `enforce` mode. In `shadow` mode the judge decides alone and
-    the classifier's opinion is added to the reason, so the two can be compared before it is
-    trusted to block."""
+    The classifier blocks only in `enforce` mode. In `shadow` mode the judge decides alone; the
+    classifier's opinion is added to the reason and counted next to the judge's verdict
+    (opspilot_guard_verdicts_total), so the two can be compared on live traffic before it is
+    trusted to block. A judge reply that is not a verdict blocks: silence is not permission."""
     mode = attack_mode()
     score = await asyncio.to_thread(attack_score, description) if mode != "off" else 0.0
     suspicious = score >= attack_threshold()
+    said = "off" if mode == "off" else "attack" if suspicious else "safe"
     if suspicious and mode == "enforce":
-        return GuardVerdict(reason=f"The attack classifier is {score:.0%} sure.", verdict="block")
+        block = GuardVerdict(reason=f"The attack classifier is {score:.0%} sure.", verdict="block")
+        return counted(block, "classifier", said)
     system = await load_prompt("guard")
-    verdict = await structured(chat, system, tagged("incident", description), GuardVerdict)
+    try:
+        verdict = await structured(chat, system, tagged("incident", description), GuardVerdict)
+    except ValidationError:
+        invalid = GuardVerdict(reason="the guard reply was not valid", verdict="block")
+        return counted(invalid, "invalid_reply", said)
     if suspicious:
         verdict.reason += f" [classifier, shadow mode: {score:.0%} sure it is an attack]"
-    return verdict
+    return counted(verdict, "judge", said)
 
 
 async def decide_route(chat: Chat, description: str) -> RouteDecision:
@@ -210,11 +225,8 @@ def build_graph(
     @observe(name="guard", as_type="guardrail")
     async def guard(state: State) -> State:
         audit = Audit(state, "guard")
-        try:
-            verdict = await judge_message(chat, state["description"])
-        except ValidationError:
-            # A reply that is not a verdict is not permission. The investigation stops here.
-            verdict = GuardVerdict(reason="the guard reply was not valid", verdict="block")
+        # A reply that is not a verdict comes back as a block: the investigation stops here.
+        verdict = await judge_message(chat, state["description"])
         audit.add(f"{verdict.verdict}ed", reason=verdict.reason)
         if verdict.verdict == "allow":
             return {"steps": audit.steps}

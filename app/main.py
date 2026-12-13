@@ -1,6 +1,7 @@
 """OpsPilot API: answers on-call questions from runbooks and investigates incidents."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -14,12 +15,13 @@ from fastapi.responses import JSONResponse
 from langfuse import get_client, observe
 from langgraph.types import Command
 from openai import AsyncOpenAI, OpenAI, OpenAIError
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from starlette.middleware.base import RequestResponseEndpoint
 
 from app import a2a, health, quality, telemetry
+from app.approvals import ApprovalStore
 from app.archive import keep_copying, open_archive, shutdown_copying
 from app.auth import caller
 from app.checkpoints import open_checkpointer
@@ -36,6 +38,8 @@ from app.settings import get_settings
 from app.share_redis import RedisShare
 from app.shared import SharedWork, closest, embed_or_nothing
 from app.tools import mcp_toolbox
+
+log = logging.getLogger(__name__)
 
 SYSTEM = """You are the runbook assistant of OpsPilot. An on-call engineer will act on your answer
 during an incident, so anything you add from general knowledge can make an outage worse.
@@ -60,6 +64,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # A different and stronger model than the one it grades, as in the eval gate.
         app.state.judge = make_chat(get_settings().judge_model)
         app.state.store = store
+        # In the same database as the checkpoints, so a paused graph is never only in Redis.
+        app.state.approvals = ApprovalStore(store.engine)
         a2a_tasks.use(store.engine)
         app.state.archive = archive = open_archive()
         copying = asyncio.create_task(keep_copying(store, archive)) if archive else None
@@ -71,10 +77,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         warm_up = asyncio.create_task(asyncio.to_thread(embed_or_nothing, "warm up"))
         yield
         await background.stop()
+        # First, while the grace period lasts: on a single server, PostgreSQL is on this node's disk.
+        if archive is not None and copying is not None:
+            seconds = get_settings().archive_shutdown_seconds
+            await shutdown_copying(copying, store, archive, seconds)
         await warm_up
         await asyncio.gather(*quality.running, return_exceptions=True)
-        if archive is not None and copying is not None:
-            await shutdown_copying(copying, store, archive)
         if app.state.redis:
             await app.state.redis.aclose()
     get_client().flush()
@@ -320,16 +328,13 @@ async def readyz(request: Request) -> JSONResponse:
 
 
 def guard_question(question: str) -> GuardVerdict:
-    """The same Guard as /incident: a question can carry an attack as well as a report can."""
+    """The same Guard as /incident: a question can carry an attack as well as a report can.
+    As there, a judge reply that is not a verdict comes back as a block."""
 
     async def judge() -> GuardVerdict:
         return await judge_message(make_chat(), question)
 
-    try:
-        return asyncio.run(judge())  # /ask runs in a worker thread, which has no event loop
-    except ValidationError:
-        # As in /incident: a reply that is not a verdict is not permission.
-        return GuardVerdict(reason="the guard reply was not valid", verdict="block")
+    return asyncio.run(judge())  # /ask runs in a worker thread, which has no event loop
 
 
 def answer(body: Ask, who: Caller = NOBODY) -> Answer:
@@ -441,13 +446,18 @@ async def finish(state: Any, job: Job, description: str, who: Caller = NOBODY) -
 
 
 async def settle(state: Any, job: Job, description: str, result: State) -> Job:
-    """A finished graph is saved like any report; a paused one waits for a person."""
+    """A finished graph is saved like any report; a paused one waits for a person.
+
+    The wait is written to the database before the job says `waiting` (app/approvals.py). If that
+    write fails, the job fails: a wait that lives only in Redis can be lost with Redis."""
     pause: list[Any] = result.get("__interrupt__") or []  # type: ignore[assignment]
     if pause:
         question = pause[0].value
-        return job.model_copy(
+        waiting = job.model_copy(
             update={"status": "waiting", "incident_id": result["incident_id"], "question": question}
         )
+        await state.approvals.wait(waiting)
+        return waiting
     report = to_report(result)
     telemetry.INVESTIGATIONS.inc()
     quality.evaluate_sample(getattr(state, "judge", None), result)
@@ -478,11 +488,14 @@ async def decide(job_id: str, body: DecisionIn, request: Request, response: Resp
     """A person approves or rejects a report that waits. The graph carries on from where it
     stopped: the checkpointer kept its state, so this copy of the api need not be the one that ran it."""
     state = request.app.state
-    job: Job | None = await state.jobs.get(job_id)
+    job = await find_job(state, job_id)
     if job is None or job.client != request.state.client:
         raise HTTPException(404, "no investigation with this id in the last day")
     if job.status != "waiting" or job.incident_id is None:
         raise HTTPException(409, "this investigation is not waiting for a decision")
+    # Two decisions at once, from two people or to two copies of the api: only one resumes it.
+    if not await state.approvals.claim(job.id, request.state.client):
+        raise HTTPException(409, "this investigation was decided already")
     decision = Decision(approve=body.approve, note=redact(body.note), by=request.state.client)
     job = job.model_copy(update={"status": "running"})
     await state.jobs.put(job)
@@ -501,11 +514,28 @@ async def resume(state: Any, job: Job, decision: Decision) -> None:
     except Exception as e:  # noqa: BLE001
         job = job.model_copy(update={"status": "failed", "error": type(e).__name__})
     await state.jobs.put(job)
+    try:
+        await state.approvals.finish(job.id, "done" if job.status == "done" else "failed")
+    except Exception:
+        # The report is saved and Redis has the job; the row only says `decided` a while longer.
+        log.exception("cannot mark the approval of %s finished", job.id)
+
+
+async def find_job(state: Any, job_id: str) -> Job | None:
+    """Redis first. A job that waited for a person is also in the database, so it outlives Redis."""
+    job: Job | None = await state.jobs.get(job_id)
+    if job is not None:
+        return job
+    job = await state.approvals.job(job_id)
+    if job is not None and job.status == "done" and job.incident_id:
+        report = await state.store.load(job.incident_id, job.client)
+        job = job.model_copy(update={"report": report})
+    return job
 
 
 @v1.get("/investigations/{job_id}")
 async def investigation(job_id: str, request: Request, response: Response) -> Job:
-    job: Job | None = await request.app.state.jobs.get(job_id)
+    job = await find_job(request.app.state, job_id)
     if job is None or job.client != request.state.client:
         raise HTTPException(404, "no investigation with this id in the last day")
     # Work runs in the copy of the api that took it. If that copy died, nobody will finish it.

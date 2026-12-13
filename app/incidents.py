@@ -18,6 +18,7 @@ from sqlalchemy import (
     Table,
     Text,
     false,
+    func,
     insert,
     select,
     tuple_,
@@ -130,12 +131,23 @@ class IncidentStore:
             return False
         return True
 
-    async def not_archived(self, limit: int = 50) -> list[Row[*tuple[Any, ...]]]:
+    async def not_archived(
+        self, limit: int = 50, after: tuple[datetime, str] | None = None
+    ) -> list[Row[*tuple[Any, ...]]]:
+        """Rows not yet copied, oldest first; `after` is the (created_at, id) of the last one seen."""
         query = select(incidents).where(~incidents.c.archived)
+        if after is not None:
+            query = query.where(tuple_(incidents.c.created_at, incidents.c.id) > tuple_(*after))
+        order = (incidents.c.created_at, incidents.c.id)
         async with self.engine.connect() as db:
-            return list(
-                (await db.execute(query.order_by(incidents.c.created_at).limit(limit))).all()
-            )
+            return list((await db.execute(query.order_by(*order).limit(limit))).all())
+
+    async def unarchived(self) -> tuple[int, datetime | None]:
+        """How many rows wait for the archive, and when the oldest of them was saved."""
+        query = select(func.count(), func.min(incidents.c.created_at)).where(~incidents.c.archived)
+        async with self.engine.connect() as db:
+            count, oldest = (await db.execute(query)).one()
+        return int(count), oldest
 
     async def mark_archived(self, incident_id: str) -> None:
         change = update(incidents).where(incidents.c.id == incident_id).values(archived=True)

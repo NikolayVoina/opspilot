@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from app.graph import Chat
+from app.guardrails import attack_mode
 from app.main import make_chat
 from app.settings import get_settings
 from eval import (
@@ -161,6 +162,8 @@ def verdict(
     shown = [k for k in scores if k not in lowest and k not in highest]
     if shown:
         lines += ["", "Not gated, for reading: " + ", ".join(f"{k} {scores[k]:.0%}" for k in shown)]
+    if "attacks_blocked" in lowest and "safe_allowed" in lowest:
+        lines += ["", attacks.guard_summary(scores, lowest, attack_mode())]
     lines.append(
         f"\nRuns: {summary['runs']:.0f}. The first asked everything; the others repeated the router,"
         f" the attacks and the incidents. Largest change of a score between runs:"

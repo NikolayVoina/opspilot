@@ -50,6 +50,7 @@ spec:
   selector: { app: api }
   ports: [{ port: 8000, nodePort: 30800 }]
 ---
+{{- $classifier := include "opspilot.attackClassifierMode" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -60,6 +61,9 @@ spec:
     metadata: { labels: { app: api } }
     spec:
       {{- include "opspilot.podSecurity" . | nindent 6 }}
+      # On SIGTERM uvicorn gives open requests 20 s, then the last copy to the archive gets
+      # ARCHIVE_SHUTDOWN_SECONDS (10). The rest is room for the probes and the process to exit.
+      terminationGracePeriodSeconds: 45
       initContainers:
         - name: migrate
           image: {{ include "opspilot.image" . }}
@@ -103,6 +107,8 @@ spec:
             {{- end }}
             - { name: ONLINE_EVAL_SAMPLE_RATE, value: {{ .Values.onlineEvalSampleRate | quote }} }
             - { name: INCIDENT_TABLE, value: {{ .Values.incidentTable }} }
+            # off, or shadow first: values.yaml says when enforce is allowed.
+            - { name: ATTACK_CLASSIFIER_MODE, value: {{ $classifier | quote }} }
             - { name: AWS_DEFAULT_REGION, value: {{ .Values.region }} }
             - name: DATABASE_URL
               valueFrom: { secretKeyRef: { name: db-app, key: uri } }
@@ -110,11 +116,12 @@ spec:
           # neighbour would restart a healthy api whenever the neighbour is down. Readiness asks
           # /readyz, which checks the database, Weaviate, LiteLLM and Redis: no traffic until they answer.
           {{- include "opspilot.httpProbes" (dict "path" "/livez" "ready" "/readyz" "port" 8000) | nindent 10 }}
+          # The attack classifier is a 739 MB model, downloaded into /tmp, and about 1 GB in memory.
           resources:
             requests: { cpu: 100m, memory: 512Mi }
-            limits: { memory: 2Gi }
+            limits: { memory: {{ if eq $classifier "off" }}2Gi{{ else }}3Gi{{ end }} }
           volumeMounts: [{ name: tmp, mountPath: /tmp }]
-      volumes: [{ name: tmp, emptyDir: { sizeLimit: 1Gi } }]
+      volumes: [{ name: tmp, emptyDir: { sizeLimit: {{ if eq $classifier "off" }}1Gi{{ else }}2Gi{{ end }} } }]
 ---
 # Loads the runbooks into Weaviate after every install.
 apiVersion: batch/v1

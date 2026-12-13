@@ -37,4 +37,5 @@ COPY alembic.ini ./
 USER 10001:10001
 ENV PATH="/srv/.venv/bin:$PATH" HOME=/tmp PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# On SIGTERM, open requests get 20 seconds, then the last archive copy runs (app/archive.py).
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "20"]

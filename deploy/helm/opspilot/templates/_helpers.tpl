@@ -74,3 +74,12 @@ valueFrom: { secretKeyRef: { name: internal-keys, key: {{ . }} } }
   valueFrom: { secretKeyRef: { name: opspilot, key: {{ . }} } }
 {{- end }}
 {{- end }}
+
+{{- /* off, shadow or enforce; anything else stops the install with the reason. */ -}}
+{{- define "opspilot.attackClassifierMode" -}}
+{{- $mode := .Values.attackClassifier.mode | toString -}}
+{{- if not (has $mode (list "off" "shadow" "enforce")) -}}
+{{- fail (printf "attackClassifier.mode is %q: write \"off\", \"shadow\" or \"enforce\", in quotes" $mode) -}}
+{{- end -}}
+{{- $mode -}}
+{{- end }}
