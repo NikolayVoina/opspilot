@@ -73,6 +73,19 @@ def test_different_problems_are_not_shared():
     assert asyncio.run(scenario()) == 4
 
 
+def test_two_clients_never_share_a_report():
+    async def scenario():
+        pool, a, b = SharedWork(60), Work(), Work()
+        await asyncio.gather(
+            pool.run("payment down", a, scope="team-a"),
+            pool.run("payment down", b, scope="team-b"),
+        )
+        await pool.run("payment is broken", a, scope="team-a")  # team-a's own report again
+        return a.runs, b.runs
+
+    assert asyncio.run(scenario()) == (1, 1)
+
+
 @pytest.mark.parametrize(
     "a, b, same",
     [

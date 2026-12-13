@@ -26,7 +26,7 @@ hide the queue.
 | `/v1/ask`: 95 of 100 answers within 2 s | the model takes 1 s of it (two calls, the Guard and the answer); the rest is ours |
 | lists and single reports: 95 of 100 within 300 ms | an index read, no model |
 | `/livez`: 95 of 100 within 100 ms | Kubernetes asks it every few seconds |
-| fewer than 10 requests not started in time | more means the test machine, not the API, was the limit |
+| fewer than 10 requests not started in time | more means the test machine, not the API, was the limit. k6 keeps 2 seconds' worth of virtual users ready, so a short pause of the shared runner does not count |
 
 ## What it does not show
 

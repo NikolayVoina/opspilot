@@ -403,11 +403,13 @@ async def incident(body: Incident, request: Request) -> IncidentReport:
 
 
 async def handle(state: Any, description: str, who: Caller = NOBODY) -> IncidentReport:
+    # Shared only with callers of the same client: the report is saved under that client.
     report, callers = await state.incidents.run(
         description,
         lambda: investigate(
             state.graph, state.store, description, who, getattr(state, "judge", None)
         ),
+        scope=who.user_id or "",
     )
     telemetry.INCIDENTS.labels(route=report.route, shared=str(callers > 1).lower()).inc()
     callers = await count_caller(state.redis, report.incident_id, callers)

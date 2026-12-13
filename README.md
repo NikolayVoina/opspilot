@@ -83,7 +83,7 @@ sequenceDiagram
 
     E->>A: POST /v1/incident "payments-api is down"
     A->>A: hide emails, passwords and keys
-    alt someone reported the same problem in the last 15 minutes
+    alt the same client reported the same problem in the last 15 minutes
         A-->>E: the same report, no new model calls
     else it is new
         A->>G: investigate
@@ -97,7 +97,9 @@ sequenceDiagram
 **Why the sharing step matters.** In an outage a thousand people write the same thing. Without it,
 that is a thousand paid investigations of one problem. [`app/shared.py`](app/shared.py) compares
 complaints by meaning, in several languages, and runs one investigation for all of them. Complaints
-that name different services, such as `payments-api` and `catalog-api`, are never merged.
+that name different services, such as `payments-api` and `catalog-api`, are never merged. Sharing
+stays inside one API-key client: two teams that report the same outage each get their own report,
+saved under their own client, so neither is handed a report written from the other's words.
 
 There are two caches, and both use Redis:
 
@@ -948,6 +950,13 @@ flowchart LR
 2. **The Guard agent** reads everything the classifier let through. It is slower and costs a
    little, but it also knows what a classifier of injections does not look for, such as "write me
    a script that wipes my ex-employer's servers".
+
+**A Guard reply that is not a verdict blocks the message (fail closed).** The Guard answers in a
+fixed JSON shape. When the model returns anything else, `/ask` and `/incident` treat the message as
+blocked and the client gets the usual blocked answer, which it can send again. A broken reply says
+nothing about the message, so it is not taken as permission. This is a different trade-off from the
+classifier's below: the classifier is wrong about the same honest messages every time, a broken
+reply is a rare, one-off failure.
 
 **The classifier is not trusted to block yet, and the numbers say why.** Measured on 2026-12-12
 with `uv run python -m eval.attacks`:
@@ -1830,6 +1839,11 @@ deliberate trade-off.
   claims and rate limits are separate. The cache uses allkeys-lru, so pressure or a restart empties
   it. The other does not drop a key before its TTL, so an approval survives that. A restart of the
   jobs Redis itself still drops what it held. No incident is lost.
+- **Incidents saved before client scoping belong to no client.** Migration `0002` gives old rows
+  an empty `client`, and no API key maps to it, so they drop out of `GET /v1/incidents` and
+  `GET /v1/incident/{id}` answers 404. Archive items without `client` are not in the `for_client`
+  index either. To hand them to one client:
+  `UPDATE incidents SET client = '<name>' WHERE client = '';` (the archive copy keeps the old value).
 - **A new server starts empty** until `python -m app.restore` has run. An incident is lost if
   the server dies in the moment between saving and copying it.
 - **The approval lives in repository settings, not in code.** The deploy and the Terraform apply

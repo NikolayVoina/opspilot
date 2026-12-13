@@ -189,3 +189,35 @@ def test_another_clients_key_sees_neither_incidents_nor_jobs(database, monkeypat
     assert (found["alpha_decision"], found["beta_decision"]) == (409, 404)
     assert found["alpha_archive"] == [found["incident_id"]]
     assert found["beta_archive"] == ["beta-row"]
+
+
+def test_two_clients_with_one_complaint_get_their_own_reports(monkeypatch):
+    """Sharing saves money inside one client; across clients it would hand over a report the
+    other client may not read back."""
+    keys = {
+        name: {"sha256": auth.digest(f"op-{name}"), "per_minute": 100} for name in ("alpha", "beta")
+    }
+    monkeypatch.setenv("OPSPILOT_AUTH", "on")
+    monkeypatch.setenv("API_KEYS", json.dumps(keys))
+    get_settings.cache_clear()
+    auth.clients.cache_clear()
+    monkeypatch.setattr(auth, "WINDOW", auth.Window())
+    graph, store = FakeGraph(), FakeStore()
+
+    async def scenario(http):
+        body = {"description": "payment is down"}
+        headers = {name: {"Authorization": f"Bearer op-{name}"} for name in ("alpha", "beta")}
+        replies = await asyncio.gather(
+            *(http.post("/v1/incident", json=body, headers=headers[n]) for n in ("alpha", "beta"))
+        )
+        ids = [r.json()["incident_id"] for r in replies]
+        own = [
+            (await http.get(f"/v1/incident/{i}", headers=headers[n])).status_code
+            for i, n in zip(ids, ("alpha", "beta"), strict=True)
+        ]
+        return ids, own
+
+    ids, own = api(graph, store, scenario)
+    assert graph.runs == 2 and len(set(ids)) == 2
+    assert own == [200, 200]
+    assert sorted(store.owners.values()) == ["alpha", "beta"]

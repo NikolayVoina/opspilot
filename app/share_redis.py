@@ -6,6 +6,7 @@ Redis being down costs only the sharing between copies: each copy still shares o
 
 import asyncio
 import base64
+import copy
 import json
 import logging
 import time
@@ -57,6 +58,16 @@ class RedisShare[T]:
     ):
         self.redis, self.seconds, self.keep = redis, seconds, keep
         self.dump_result, self.load_result, self.closest = dump, load, closest
+        self.entries_key, self.lock_key = ENTRIES, LOCK
+
+    def scoped(self, scope: str) -> "RedisShare[T]":
+        """The same share with its own entries and lock for one API-key client."""
+        if not scope:
+            return self
+        other = copy.copy(self)
+        other.entries_key = f"{ENTRIES}:by-client:{scope}"
+        other.lock_key = f"{LOCK}:by-client:{scope}"
+        return other
 
     async def run(
         self, text: str, vector: np.ndarray, work: Callable[[], Awaitable[T]]
@@ -79,7 +90,7 @@ class RedisShare[T]:
             await asyncio.sleep(0.5)
 
     async def entries(self) -> list[Saved]:
-        found = await self.redis.hgetall(ENTRIES)
+        found = await self.redis.hgetall(self.entries_key)
         return [load(k, v) for k, v in found.items()]  # type: ignore[arg-type]
 
     async def find(self, like: Saved) -> Saved | None:
@@ -88,7 +99,7 @@ class RedisShare[T]:
 
     async def claim(self, mine: Saved) -> Saved:
         """Looks again under a lock, so that two copies cannot both start the work."""
-        async with self.redis.lock(LOCK, timeout=10, blocking_timeout=10):
+        async with self.redis.lock(self.lock_key, timeout=10, blocking_timeout=10):
             if found := await self.find(mine):
                 return found
             saved = sorted(await self.entries(), key=lambda e: e.expires)
@@ -96,13 +107,13 @@ class RedisShare[T]:
                 e.id for e in saved[: len(saved) - LIMIT + 1]
             ]
             if old:
-                await self.redis.hdel(ENTRIES, *old)
+                await self.redis.hdel(self.entries_key, *old)
             mine.expires = time.time() + CLAIM_SECONDS
             await self.save(mine)
             return mine
 
     async def save(self, entry: Saved) -> None:
-        await self.redis.hset(ENTRIES, entry.id, entry.dump())
+        await self.redis.hset(self.entries_key, entry.id, entry.dump())
 
     async def renew(self, mine: Saved) -> None:
         while True:
@@ -128,7 +139,7 @@ class RedisShare[T]:
                     mine.expires = time.time() + self.seconds
                     await self.save(mine)
                 else:
-                    await self.redis.hdel(ENTRIES, mine.id)
+                    await self.redis.hdel(self.entries_key, mine.id)
             except RedisError:
                 log.exception("cannot save shared work in Redis")
         return result, self.seconds if finished else 0
