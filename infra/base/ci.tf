@@ -146,8 +146,10 @@ data "aws_iam_policy_document" "github_apply" {
       "arn:aws:iam::${local.account}:instance-profile/opspilot-*",
     ]
   }
+  # GitHub's identity provider, and the cluster's own (infra/cluster, "What each pod may do in
+  # AWS"), whose address is the bucket that holds its public keys.
   statement {
-    sid = "GithubAsIdentityProvider"
+    sid = "OurIdentityProviders"
     actions = [
       "iam:AddClientIDToOpenIDConnectProvider",
       "iam:CreateOpenIDConnectProvider",
@@ -157,7 +159,10 @@ data "aws_iam_policy_document" "github_apply" {
       "iam:UntagOpenIDConnectProvider",
       "iam:UpdateOpenIDConnectProviderThumbprint",
     ]
-    resources = [aws_iam_openid_connect_provider.github.arn]
+    resources = [
+      aws_iam_openid_connect_provider.github.arn,
+      "arn:aws:iam::${local.account}:oidc-provider/opspilot-oidc-${local.account}.s3.${local.region}.amazonaws.com",
+    ]
   }
   statement {
     sid       = "ReadIam"

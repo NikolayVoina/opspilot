@@ -170,14 +170,21 @@ def test_a_sidecar_is_not_reported_as_the_application(backend):
 
 
 def test_mcp_egress_is_not_open_to_the_internet():
+    """The mcp pod reaches the Kubernetes API by its exact addresses, not a range on 443.
+    The rendered rules are checked on a real cluster in .github/workflows/chart.yml."""
+    import re
     from pathlib import Path
 
     text = Path("deploy/helm/opspilot/templates/network.yaml").read_text(encoding="utf-8")
     mcp = next(part for part in text.split("---") if "\n  name: mcp\n" in part)
     rules = "\n".join(line for line in mcp.splitlines() if not line.strip().startswith("#"))
-    assert "opspilot.kubeApi" not in rules
-    assert "0.0.0.0/0" not in rules
-    assert "10.0.0.0/8" in rules and "443" in rules and "6443" in rules
+    assert "opspilot.kubeApi" in rules
+    assert "ipBlock" not in rules and "opspilot.web" not in rules
+    # The helper itself: one host per rule, never a range.
+    start = text.index('define "opspilot.kubeApi"')
+    helper = text[start : text.index("{{- define", start)]
+    cidrs = re.findall(r"cidr: (.+?) \} \}", helper)
+    assert cidrs == ["{{ index $parts 0 }}/32"]
 
 
 def test_fixtures_do_not_pick_one_of_two_prefix_matches(tmp_path):

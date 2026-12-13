@@ -1,0 +1,37 @@
+{{- /*
+ServiceAccounts of the pods that may hold an AWS role (values `awsRoles`). The annotation names
+the role; External Secrets reads it, and so would the EKS webhook. The api and LiteLLM get their
+token from the chart itself (opspilot.awsTokenVolume). None of them mounts a token for the
+Kubernetes API: they do not talk to it.
+*/ -}}
+{{- $litellm := include "opspilot.litellmRole" . }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api
+  {{- with .Values.awsRoles.api }}
+  annotations: { eks.amazonaws.com/role-arn: {{ . | quote }} }
+  {{- end }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: litellm
+  {{- with $litellm }}
+  annotations: { eks.amazonaws.com/role-arn: {{ . | quote }} }
+  {{- end }}
+automountServiceAccountToken: false
+{{- if .Values.externalSecrets.enabled }}
+---
+# No pod runs as this one. The External Secrets operator asks Kubernetes for a token in its name
+# (SecretStore `aws`) and shows it to AWS STS, which gives back keys of the role below.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: external-secrets
+  {{- with .Values.awsRoles.externalSecrets }}
+  annotations: { eks.amazonaws.com/role-arn: {{ . | quote }} }
+  {{- end }}
+automountServiceAccountToken: false
+{{- end }}

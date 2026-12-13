@@ -163,6 +163,8 @@ resource "aws_vpc_security_group_egress_rule" "all" {
 }
 
 # --- What the server may do in AWS -------------------------------------------
+# The node's own role: pull our images and be managed through SSM. Nothing an application needs.
+# Pods that call AWS get roles of their own (below), so the node's role is worth little to a pod.
 
 data "aws_iam_policy_document" "ec2_trust" {
   statement {
@@ -188,44 +190,6 @@ data "aws_iam_policy_document" "server" {
       "arn:aws:ecr:${local.region}:${local.account}:repository/charts/opspilot",
     ]
   }
-  # External Secrets assumes opspilot-external-secrets (below) to read opspilot/app.
-  # The instance role the api pod gets from the metadata address must not be able to.
-  statement {
-    sid       = "AssumeExternalSecrets"
-    actions   = ["sts:AssumeRole"]
-    resources = [aws_iam_role.external_secrets.arn]
-  }
-  statement {
-    sid       = "SaveIncidents"
-    actions   = ["dynamodb:PutItem", "dynamodb:GetItem"]
-    resources = ["arn:aws:dynamodb:${local.region}:${local.account}:table/opspilot-incidents"]
-  }
-  # Claude on Bedrock, the second provider behind LiteLLM (ADR-0016). Only this one model, and
-  # only through the EU inference profile: the profile ARN, plus the model in whichever EU Region
-  # the profile sends the request to, allowed only when the request came through that profile.
-  statement {
-    sid       = "InvokeClaudeThroughTheEuProfile"
-    actions   = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
-    resources = [local.bedrock_profile_arn]
-  }
-  statement {
-    sid       = "InvokeClaudeInEuRegions"
-    actions   = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
-    resources = ["arn:aws:bedrock:eu-*::foundation-model/${local.bedrock_model}"]
-    condition {
-      test     = "StringEquals"
-      variable = "bedrock:InferenceProfileArn"
-      values   = [local.bedrock_profile_arn]
-    }
-  }
-  statement {
-    sid     = "ListIncidents"
-    actions = ["dynamodb:Query"]
-    resources = [
-      "arn:aws:dynamodb:${local.region}:${local.account}:table/opspilot-incidents/index/newest",
-      "arn:aws:dynamodb:${local.region}:${local.account}:table/opspilot-incidents/index/for_client",
-    ]
-  }
 }
 
 resource "aws_iam_role" "server" {
@@ -249,32 +213,155 @@ resource "aws_iam_instance_profile" "server" {
   role = aws_iam_role.server.name
 }
 
-# The only role that may read opspilot/app. External Secrets assumes it with an id that is not
-# in the instance metadata, so the api pod's credentials cannot. It also reads the LiteLLM salt,
-# because one SecretStore uses one identity for both.
-resource "random_id" "external_secrets" {
-  byte_length = 16
+# --- What each pod may do in AWS (IRSA on k3s) ---------------------------------
+# The way EKS gives a pod its own role, without EKS. Kubernetes signs a short-lived token for the
+# pod's ServiceAccount with audience sts.amazonaws.com; AWS STS checks the signature against the
+# cluster's public keys and returns keys for the one role that trusts that ServiceAccount. For that,
+# the cluster's OIDC discovery document and key set must be public: an S3 bucket holds the two files
+# (public keys only), and Terraform copies them there from the server (publish-oidc.sh).
+
+resource "aws_s3_bucket" "oidc" {
+  bucket        = "opspilot-oidc-${local.account}"
+  force_destroy = true
 }
 
-locals {
-  external_secrets_id = sensitive(random_id.external_secrets.hex)
-}
-
-data "aws_iam_policy_document" "external_secrets_trust" {
-  statement {
-    actions = ["sts:AssumeRole"]
-    principals {
-      type        = "AWS"
-      identifiers = [aws_iam_role.server.arn]
-    }
-    condition {
-      test     = "StringEquals"
-      variable = "sts:ExternalId"
-      values   = [local.external_secrets_id]
+# S3's own keys. A customer key (KMS) would lock out the anonymous reader these files are for.
+#trivy:ignore:AVD-AWS-0132
+#trivy:ignore:AWS-0132
+resource "aws_s3_bucket_server_side_encryption_configuration" "oidc" {
+  bucket = aws_s3_bucket.oidc.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
     }
   }
 }
 
+# Public reads of the two files only, by bucket policy; ACLs stay off. Public on purpose: STS
+# reads them without credentials, the way it reads EKS's or GitHub's.
+#trivy:ignore:AVD-AWS-0087
+#trivy:ignore:AWS-0087
+#trivy:ignore:AVD-AWS-0093
+#trivy:ignore:AWS-0093
+resource "aws_s3_bucket_public_access_block" "oidc" {
+  bucket                  = aws_s3_bucket.oidc.id
+  block_public_acls       = true
+  ignore_public_acls      = true
+  block_public_policy     = false
+  restrict_public_buckets = false
+}
+
+data "aws_iam_policy_document" "oidc_public" {
+  statement {
+    sid     = "TheClustersPublicKeys"
+    actions = ["s3:GetObject"]
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+    resources = [for key in local.oidc_files : "${aws_s3_bucket.oidc.arn}/${key}"]
+  }
+}
+
+resource "aws_s3_bucket_policy" "oidc" {
+  bucket     = aws_s3_bucket.oidc.id
+  policy     = data.aws_iam_policy_document.oidc_public.json
+  depends_on = [aws_s3_bucket_public_access_block.oidc]
+}
+
+# AWS checks the bucket's TLS certificate against its own list of trusted authorities, so no
+# thumbprint. Created after the files are in place, so AWS finds them when it looks.
+resource "aws_iam_openid_connect_provider" "cluster" {
+  url            = local.oidc_issuer
+  client_id_list = ["sts.amazonaws.com"]
+  depends_on     = [terraform_data.oidc_published]
+}
+
+locals {
+  oidc_host   = aws_s3_bucket.oidc.bucket_regional_domain_name
+  oidc_issuer = "https://${aws_s3_bucket.oidc.bucket_regional_domain_name}"
+  oidc_files  = [".well-known/openid-configuration", "openid/v1/jwks"]
+
+  # Role name -> the ServiceAccounts (namespace/name) whose pods may take it. The chart makes
+  # these ServiceAccounts; tests/test_pod_roles.py checks that the names match.
+  pod_roles = {
+    api              = ["opspilot/api"]
+    litellm          = ["opspilot/litellm"]
+    external-secrets = ["opspilot/external-secrets", "argocd/external-secrets"]
+  }
+  # Written as text, not read from the roles: the server must exist before AWS will accept the
+  # identity provider (its files come from the server), and the roles trust that provider.
+  pod_role_arns = { for name in keys(local.pod_roles) : name => "arn:aws:iam::${local.account}:role/opspilot-${name}" }
+}
+
+data "aws_iam_policy_document" "pod_trust" {
+  for_each = local.pod_roles
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.cluster.arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "${local.oidc_host}:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "${local.oidc_host}:sub"
+      values   = [for account in each.value : "system:serviceaccount:${replace(account, "/", ":")}"]
+    }
+  }
+}
+
+resource "aws_iam_role" "pod" {
+  for_each             = local.pod_roles
+  name                 = "opspilot-${each.key}"
+  assume_role_policy   = data.aws_iam_policy_document.pod_trust[each.key].json
+  max_session_duration = 3600
+}
+
+# The api: writes and reads the incident archive. Nothing else.
+data "aws_iam_policy_document" "api" {
+  statement {
+    sid       = "SaveIncidents"
+    actions   = ["dynamodb:PutItem", "dynamodb:GetItem"]
+    resources = ["arn:aws:dynamodb:${local.region}:${local.account}:table/opspilot-incidents"]
+  }
+  statement {
+    sid     = "ListIncidents"
+    actions = ["dynamodb:Query"]
+    resources = [
+      "arn:aws:dynamodb:${local.region}:${local.account}:table/opspilot-incidents/index/newest",
+      "arn:aws:dynamodb:${local.region}:${local.account}:table/opspilot-incidents/index/for_client",
+    ]
+  }
+}
+
+# LiteLLM: Claude on Bedrock, the second provider (ADR-0016). Only this one model, and only
+# through the EU inference profile: the profile ARN, plus the model in whichever EU Region the
+# profile sends the request to, allowed only when the request came through that profile.
+data "aws_iam_policy_document" "litellm" {
+  statement {
+    sid       = "InvokeClaudeThroughTheEuProfile"
+    actions   = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+    resources = [local.bedrock_profile_arn]
+  }
+  statement {
+    sid       = "InvokeClaudeInEuRegions"
+    actions   = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+    resources = ["arn:aws:bedrock:eu-*::foundation-model/${local.bedrock_model}"]
+    condition {
+      test     = "StringEquals"
+      variable = "bedrock:InferenceProfileArn"
+      values   = [local.bedrock_profile_arn]
+    }
+  }
+}
+
+# External Secrets: the only role that may read opspilot/app, and the LiteLLM salt, because one
+# SecretStore uses one identity for both.
 data "aws_iam_policy_document" "external_secrets" {
   statement {
     sid       = "ReadOurSecret"
@@ -283,34 +370,33 @@ data "aws_iam_policy_document" "external_secrets" {
   }
 }
 
-resource "aws_iam_role" "external_secrets" {
-  name               = "opspilot-external-secrets"
-  assume_role_policy = data.aws_iam_policy_document.external_secrets_trust.json
-}
-
-resource "aws_iam_role_policy" "external_secrets" {
+resource "aws_iam_role_policy" "pod" {
+  for_each = {
+    api              = data.aws_iam_policy_document.api.json
+    litellm          = data.aws_iam_policy_document.litellm.json
+    external-secrets = data.aws_iam_policy_document.external_secrets.json
+  }
   name   = "opspilot"
-  role   = aws_iam_role.external_secrets.id
-  policy = data.aws_iam_policy_document.external_secrets.json
+  role   = aws_iam_role.pod[each.key].id
+  policy = each.value
 }
 
-# Writes the role and the external id onto the server, where deploy.sh passes them to Helm.
-# They are not in user-data: the api pod can read that from the metadata address.
-resource "terraform_data" "external_secrets_on_the_server" {
-  triggers_replace = [
-    aws_instance.server.id,
-    aws_iam_role.external_secrets.arn,
-    local.external_secrets_id,
-  ]
+# Copies the cluster's public keys to the bucket, from the server, with the credentials of
+# whoever runs Terraform. The server itself cannot write there: a pod that reached the node's
+# role could otherwise replace the keys and sign tokens for any role above.
+resource "terraform_data" "oidc_published" {
+  triggers_replace = [aws_instance.server.id, aws_s3_bucket.oidc.id]
 
   provisioner "local-exec" {
-    command = "${path.module}/push-eso-values.sh"
+    interpreter = ["bash"]
+    command     = "${path.module}/publish-oidc.sh"
     environment = {
       INSTANCE_ID = aws_instance.server.id
-      ROLE_ARN    = aws_iam_role.external_secrets.arn
-      EXTERNAL_ID = local.external_secrets_id
+      BUCKET      = aws_s3_bucket.oidc.id
+      ISSUER      = local.oidc_issuer
     }
   }
+  depends_on = [aws_s3_bucket_policy.oidc]
 }
 
 # --- Server ------------------------------------------------------------------
@@ -325,6 +411,8 @@ resource "aws_instance" "server" {
 
   user_data = templatefile("${path.module}/user_data.sh.tftpl", {
     k3s_version               = var.k3s_version
+    oidc_issuer               = local.oidc_issuer
+    pod_roles                 = local.pod_role_arns
     helm_version              = var.helm_version
     cnpg_version              = var.cnpg_chart_version
     external_secrets_version  = var.external_secrets_chart_version
@@ -336,22 +424,27 @@ resource "aws_instance" "server" {
     argocd_values             = file("${path.module}/../../deploy/argocd/values.yaml")
     argocd_manifests = join("\n---\n", [
       templatefile("${path.module}/../../deploy/argocd/repo-credentials.yaml", {
-        region     = local.region
-        repo_url   = var.gitops_repo_url
-        aws_secret = data.aws_secretsmanager_secret.app.name
+        region                = local.region
+        repo_url              = var.gitops_repo_url
+        aws_secret            = data.aws_secretsmanager_secret.app.name
+        external_secrets_role = local.pod_role_arns["external-secrets"]
       }),
       templatefile("${path.module}/../../deploy/argocd/application.yaml", {
-        repo_url         = var.gitops_repo_url
-        revision         = var.gitops_revision
-        image_repository = "${local.registry}/opspilot"
+        repo_url              = var.gitops_repo_url
+        revision              = var.gitops_revision
+        image_repository      = "${local.registry}/opspilot"
+        api_role              = local.pod_role_arns["api"]
+        litellm_role          = local.pod_role_arns["litellm"]
+        external_secrets_role = local.pod_role_arns["external-secrets"]
       }),
     ])
   })
 
-  # Two hops, so a pod can read instance credentials. network.yaml allows that for the api
-  # pod, which writes and reads the incident archive, and for LiteLLM when Bedrock is on.
-  # External Secrets runs in its own namespace and assumes opspilot-external-secrets.
-  # The instance role itself has no secretsmanager:GetSecretValue on opspilot/app.
+  # Two hops, so a pod can reach the metadata address at all: the Sigstore policy-controller
+  # (namespace cosign-system) reads our signatures from ECR with the node's role. No pod of the
+  # opspilot namespace can: network.yaml gives none of them a route to 169.254.0.0/16, and they
+  # take their own roles above instead. What a pod that does get there finds is the node's role,
+  # which may only pull our two repositories and talk to SSM.
   metadata_options {
     http_tokens                 = "required"
     http_put_response_hop_limit = 2

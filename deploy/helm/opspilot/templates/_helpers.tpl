@@ -83,3 +83,32 @@ valueFrom: { secretKeyRef: { name: internal-keys, key: {{ . }} } }
 {{- end -}}
 {{- $mode -}}
 {{- end }}
+
+{{- /*
+An AWS identity for a pod (awsRoles): a token that Kubernetes signs for the pod's ServiceAccount,
+with AWS STS as its audience, and the variables every AWS SDK reads to trade it for short-lived
+keys of the role. The same thing the EKS pod identity webhook adds to a pod, written out here.
+awsEnv takes the role ARN.
+*/ -}}
+{{- define "opspilot.awsEnv" -}}
+- { name: AWS_ROLE_ARN, value: {{ . | quote }} }
+- { name: AWS_WEB_IDENTITY_TOKEN_FILE, value: /var/run/secrets/aws/token }
+- { name: AWS_STS_REGIONAL_ENDPOINTS, value: regional }
+{{- end }}
+
+{{- define "opspilot.awsTokenMount" -}}
+- { name: aws-token, mountPath: /var/run/secrets/aws, readOnly: true }
+{{- end }}
+
+{{- /* An hour, renewed by the kubelet at 80% of that; the SDKs read the file again each time. */ -}}
+{{- define "opspilot.awsTokenVolume" -}}
+- name: aws-token
+  projected:
+    sources:
+      - serviceAccountToken: { audience: sts.amazonaws.com, expirationSeconds: 3600, path: token }
+{{- end }}
+
+{{- /* LiteLLM's role, only while Bedrock is on: with Bedrock off it has no reason to call AWS. */ -}}
+{{- define "opspilot.litellmRole" -}}
+{{- if .Values.bedrock.enabled }}{{ .Values.awsRoles.litellm }}{{ end -}}
+{{- end }}

@@ -1,6 +1,7 @@
 {{- if .Values.externalSecrets.enabled }}
-# Copies the keys from AWS Secrets Manager. On the server this assumes opspilot-external-secrets,
-# not the instance role the api pod reads from the metadata address.
+# Copies the keys from AWS Secrets Manager, as the role opspilot-external-secrets: the only role
+# that may read opspilot/app. The operator gets a token of the ServiceAccount external-secrets
+# (templates/identities.yaml) and trades it at AWS STS for that role's keys.
 apiVersion: external-secrets.io/v1
 kind: SecretStore
 metadata:
@@ -10,11 +11,12 @@ spec:
     aws:
       service: SecretsManager
       region: {{ .Values.region }}
-      {{- if .Values.externalSecrets.roleArn }}
-      # Not the instance role the api reads from the metadata address. That role cannot
-      # GetSecretValue on opspilot/app; this one can, and only with the external id.
-      role: {{ .Values.externalSecrets.roleArn | quote }}
-      externalID: {{ .Values.externalSecrets.externalId | quote }}
+      {{- if .Values.awsRoles.externalSecrets }}
+      auth:
+        jwt:
+          serviceAccountRef: { name: external-secrets }
+      {{- else }}
+      # No role given: the operator's own credentials, which on the server cannot read the secret.
       {{- end }}
 ---
 apiVersion: external-secrets.io/v1
@@ -190,6 +192,7 @@ spec:
   selector: { app: litellm }
   ports: [{ port: 4000 }]
 ---
+{{- $litellmRole := include "opspilot.litellmRole" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -204,6 +207,7 @@ spec:
         config: {{ include "opspilot.litellmConfig" . | sha256sum }}
     spec:
       {{- include "opspilot.podSecurity" . | nindent 6 }}
+      serviceAccountName: litellm
       containers:
         - name: litellm
           image: {{ .Values.litellmImage }}
@@ -238,9 +242,12 @@ spec:
             - name: ANTHROPIC_API_KEY
               valueFrom: { secretKeyRef: { name: opspilot, key: ANTHROPIC_API_KEY } }
             {{- if .Values.bedrock.enabled }}
-            # Bedrock, the second provider: no key, LiteLLM signs with the server's IAM role,
-            # which it reads from the metadata address (see templates/network.yaml).
+            # Bedrock, the second provider: no key. LiteLLM signs with its own role, which may
+            # call one model and nothing else (templates/identities.yaml).
             - { name: AWS_REGION, value: {{ .Values.region | quote }} }
+            {{- end }}
+            {{- with $litellmRole }}
+            {{- include "opspilot.awsEnv" . | nindent 12 }}
             {{- end }}
           # The first start also creates the tables in the database, so it gets five minutes.
           {{- include "opspilot.httpProbes" (dict "path" "/health/liveliness" "port" 4000) | nindent 10 }}
@@ -250,7 +257,13 @@ spec:
           volumeMounts:
             - { name: config, mountPath: /app/config.yaml, subPath: config.yaml }
             - { name: tmp, mountPath: /tmp }
+            {{- if $litellmRole }}
+            {{- include "opspilot.awsTokenMount" . | nindent 12 }}
+            {{- end }}
       volumes:
         - { name: tmp, emptyDir: { sizeLimit: 1Gi } }
         - name: config
           configMap: { name: litellm }
+        {{- if $litellmRole }}
+        {{- include "opspilot.awsTokenVolume" . | nindent 8 }}
+        {{- end }}

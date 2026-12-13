@@ -61,6 +61,7 @@ spec:
     metadata: { labels: { app: api } }
     spec:
       {{- include "opspilot.podSecurity" . | nindent 6 }}
+      serviceAccountName: api
       # On SIGTERM uvicorn gives open requests 20 s, then the last copy to the archive gets
       # ARCHIVE_SHUTDOWN_SECONDS (10). The rest is room for the probes and the process to exit.
       terminationGracePeriodSeconds: 45
@@ -110,6 +111,10 @@ spec:
             # off, or shadow first: values.yaml says when enforce is allowed.
             - { name: ATTACK_CLASSIFIER_MODE, value: {{ $classifier | quote }} }
             - { name: AWS_DEFAULT_REGION, value: {{ .Values.region }} }
+            {{- with .Values.awsRoles.api }}
+            # Its own role: the incident archive, nothing else (templates/identities.yaml).
+            {{- include "opspilot.awsEnv" . | nindent 12 }}
+            {{- end }}
             - name: DATABASE_URL
               valueFrom: { secretKeyRef: { name: db-app, key: uri } }
           # Liveness and startup ask /livez, which answers by itself: a probe that depended on a
@@ -120,8 +125,16 @@ spec:
           resources:
             requests: { cpu: 100m, memory: 512Mi }
             limits: { memory: {{ if eq $classifier "off" }}2Gi{{ else }}3Gi{{ end }} }
-          volumeMounts: [{ name: tmp, mountPath: /tmp }]
-      volumes: [{ name: tmp, emptyDir: { sizeLimit: {{ if eq $classifier "off" }}1Gi{{ else }}2Gi{{ end }} } }]
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            {{- if .Values.awsRoles.api }}
+            {{- include "opspilot.awsTokenMount" . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - { name: tmp, emptyDir: { sizeLimit: {{ if eq $classifier "off" }}1Gi{{ else }}2Gi{{ end }} } }
+        {{- if .Values.awsRoles.api }}
+        {{- include "opspilot.awsTokenVolume" . | nindent 8 }}
+        {{- end }}
 ---
 # Loads the runbooks into Weaviate after every install.
 apiVersion: batch/v1

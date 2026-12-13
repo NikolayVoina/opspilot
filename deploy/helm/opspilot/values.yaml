@@ -20,10 +20,21 @@ awsSecret: opspilot/app
 # Off only in CI, where there is no AWS and the test makes the Kubernetes secret itself.
 externalSecrets:
   enabled: true
-  # On the server, deploy.sh passes /etc/opspilot/external-secrets.yaml, written by Terraform.
-  # Empty leaves the SecretStore on the instance role, which cannot read opspilot/app.
-  roleArn: ""
-  externalId: ""
+# The AWS role of each pod that calls AWS (infra/cluster/main.tf, "What each pod may do in AWS").
+# The pod shows AWS STS a token that Kubernetes signed for its ServiceAccount and gets keys for
+# its own role, nothing more; no pod of this namespace may reach the server's metadata address.
+# On the server they come from Terraform: deploy.sh passes /etc/opspilot/aws.yaml, Argo CD its
+# Application. Empty: the pod gets no AWS identity (CI, a laptop).
+awsRoles:
+  api: ""              # writes and reads the incident archive in DynamoDB
+  litellm: ""          # calls Claude on Bedrock, when bedrock.enabled
+  externalSecrets: ""  # reads opspilot/app and the LiteLLM salt from Secrets Manager
+# The Kubernetes API server, for the pods that talk to it (mcp, the database, Prometheus, Alloy),
+# as "address:port". The network policy allows exactly these, not a range. Empty: the chart reads
+# them from the cluster (Service and EndpointSlice `kubernetes` in `default`). Argo CD renders
+# without looking into the cluster, so its Application passes them (deploy/argocd/application.yaml).
+kubeApi:
+  endpoints: []
 # Admission check of image signatures (templates/signatures.yaml). Needs the Sigstore
 # policy-controller in the cluster, so the deploy turns it on, not the default.
 signatures:
@@ -97,8 +108,8 @@ selfhosted:
 weaviateImage: semitechnologies/weaviate:1.41.3@sha256:e300d41faf1cff599b567b3120c658a5bb7edc7eef8334951316cafb2ae814c2
 # A release at least a few days old, pinned by digest: a tag can be moved, a digest cannot.
 # Claude on Amazon Bedrock as the second provider behind LiteLLM (alias fast-bedrock, ADR-0016).
-# On: the LiteLLM pod may use the server's IAM role. Off: it gets no AWS identity, and the
-# fallback goes straight to fast-backup.
+# On: the LiteLLM pod takes awsRoles.litellm. Off: it gets no AWS identity, and the fallback goes
+# straight to fast-backup.
 bedrock:
   enabled: true
 litellmImage: ghcr.io/berriai/litellm:v1.113.1@sha256:e66ca4822ce39747f4e27137370bc426d49432d5f0097ea23dfc4aafa4980aab

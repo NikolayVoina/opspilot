@@ -583,15 +583,15 @@ second source of the same Claude model ([ADR-0016](docs/adr/0016-bedrock-as-the-
 
 ```mermaid
 flowchart LR
-    litellm["LiteLLM pod"] -->|"1. who am I?"| imds["instance metadata<br/>169.254.169.254"]
-    imds -->|"short-lived credentials<br/>of the server's IAM role"| litellm
+    litellm["LiteLLM pod"] -->|"1. its ServiceAccount token"| sts["AWS STS"]
+    sts -->|"short-lived keys<br/>of the role opspilot-litellm"| litellm
     litellm -->|"2. signed call: eu.anthropic.claude-haiku-5-5"| profile["Bedrock, Frankfurt:<br/>EU inference profile"]
     profile -->|"3. sends it to an EU Region<br/>with free capacity"| regions["Frankfurt, Ireland, Paris,<br/>Stockholm, Milan, Spain"]
 ```
 
-- **No key anywhere.** LiteLLM signs the call with the server's IAM role, whose credentials it
-  reads from the metadata address and which AWS rotates by itself. The network policy lets only the
-  api and LiteLLM pods reach that address; `bedrock.enabled: false` in the chart takes it away.
+- **No key anywhere.** LiteLLM signs the call with a role of its own, `opspilot-litellm`, which it
+  gets from AWS STS for the token Kubernetes signs for its ServiceAccount; the keys last an hour
+  ([a role per pod](#a-role-per-pod)). `bedrock.enabled: false` in the chart takes the role away.
 - **One model, EU only.** [`infra/cluster`](infra/cluster/main.tf) lets the role call exactly one
   inference profile, `eu.anthropic.claude-haiku-5-5`, and the model behind it only when the call
   came through that profile. An *inference profile* is Bedrock's router: the `eu.` one spreads
@@ -1353,7 +1353,10 @@ flowchart TD
 
 Nothing is applied by a merge alone. The server costs money by the hour, so starting it
 (`cluster`, `apply`) and stopping it (`cluster`, `destroy`) are buttons a person presses:
-**Actions, terraform, Run workflow**. The same commands still work from a laptop.
+**Actions, terraform, Run workflow**. The same commands still work from a laptop. `apply` in
+`infra/cluster` ends with a bash script that publishes the server's public keys
+([a role per pod](#a-role-per-pod)), so on Windows run it from Git Bash, with the AWS CLI and
+Python 3 at hand.
 
 Set up once, after `terraform -chdir=infra/base apply` from a laptop has created the two roles
 (GitHub, **Settings, Secrets and variables, Actions**):
@@ -1491,8 +1494,7 @@ flowchart LR
     api --> jobs["Redis (jobs)"]
     api --> db[("PostgreSQL")]
     api --> tempo["Tempo"]
-    api -->|"only pod allowed"| meta["AWS metadata address<br/>(the server's role)"]
-    api --> web(("internet, port 443"))
+    api --> web(("internet, port 443<br/>incl. AWS STS, DynamoDB"))
     mcp --> weaviate
     mcp --> prom["Prometheus"]
     mcp --> k8s["Kubernetes API"]
@@ -1513,10 +1515,13 @@ flowchart LR
 ```
 
 Every arrow is one rule; anything not drawn is refused. Redis, Weaviate, Tempo and Loki call nobody.
-"Internet, port 443" leaves out private addresses and the AWS metadata address, so a pod cannot
-borrow the server's AWS role; only the api may, to save incidents to DynamoDB. The Kubernetes API
-rule names ports and not an address, because the API server lives on the node and its address
-differs per cluster. All pods may ask the cluster's DNS.
+"Internet, port 443" leaves out private addresses and the AWS metadata address, so no pod of ours
+can borrow the server's AWS role; the api and LiteLLM get roles of their own instead
+([a role per pod](#a-role-per-pod)). "Kubernetes API" is two exact addresses, each one host and one
+port: the API's Service (443) and the API server on the node (6443). The chart reads them from the
+cluster when it is installed; Argo CD gets them from the server's boot script, because it renders
+the chart without looking into the cluster. No range: a range on 443 would let the mcp pod open
+HTTPS to other hosts. All pods may ask the cluster's DNS.
 
 ### Signatures checked when a pod is created
 
@@ -1566,6 +1571,7 @@ flowchart TB
             oidc["OIDC: access for GitHub, one role per job kind"]
         end
         subgraph session["infra/cluster: only while working, about 0.13 USD an hour"]
+            keys["S3: the cluster's public keys<br/>roles api, litellm, external-secrets"]
             subgraph vpc["VPC: nothing may connect in"]
                 subgraph ec2["EC2 server with k3s"]
                     pods["pods: api, mcp, litellm, weaviate, redis, db"]
@@ -1583,10 +1589,50 @@ flowchart TB
     secrets --> eso --> pods
     pods --> dynamo
     pods -.->|"if Anthropic fails"| bedrock
+    keys -.->|"who may take which role"| eso
 ```
 
 The split into two folders is about money. `terraform destroy` in `infra/cluster` stops the hourly
 bill, and everything worth keeping is in `infra/base`.
+
+### A role per pod
+
+Three pods call AWS, and each has a role that allows its own job only
+([ADR-0019](docs/adr/0019-a-role-per-pod-through-the-clusters-own-oidc-issuer.md)):
+
+| Pod | Role | May |
+| --- | --- | --- |
+| api | `opspilot-api` | write and read incidents in DynamoDB |
+| LiteLLM | `opspilot-litellm` | call one Claude model on Bedrock, through the EU profile |
+| External Secrets (no pod of its own: the operator acts for a ServiceAccount) | `opspilot-external-secrets` | read `opspilot/app` and the LiteLLM salt |
+
+This is IRSA ("IAM roles for service accounts"), the way EKS does it, built on k3s:
+
+```mermaid
+sequenceDiagram
+    participant K as Kubernetes (k3s)
+    participant P as api pod
+    participant S as AWS STS
+    participant B as S3: the cluster's public keys
+    K->>P: a token for ServiceAccount opspilot/api,<br/>audience sts.amazonaws.com, one hour
+    P->>S: AssumeRoleWithWebIdentity(opspilot-api, token)
+    S->>B: is this signature the cluster's?
+    S->>S: does opspilot-api trust system:serviceaccount:opspilot:api?
+    S-->>P: keys of opspilot-api for an hour
+    P->>P: DynamoDB with those keys
+```
+
+- **Kubernetes signs, AWS checks.** k3s signs ServiceAccount tokens as the address of an S3 bucket
+  that holds its two public files, the OIDC discovery document and the key set. IAM knows that
+  address as an identity provider. Each role's trust policy names the one ServiceAccount that may
+  take it.
+- **Who writes the keys.** Terraform copies them to the bucket from the server, with the rights of
+  whoever applies it ([`publish-oidc.sh`](infra/cluster/publish-oidc.sh)). The server itself cannot
+  write there, so a break-in cannot replace them with its own.
+- **The pod's side.** The chart mounts the token and sets `AWS_ROLE_ARN` and
+  `AWS_WEB_IDENTITY_TOKEN_FILE`, which every AWS SDK reads. On EKS a webhook adds the same lines.
+- **The server's own role** may only pull our images and talk to SSM. No pod of ours may reach the
+  metadata address where it lives.
 
 ## Run it on a laptop
 
@@ -1693,6 +1739,9 @@ aws sso login --profile opspilot                    # sign in
 $env:AWS_PROFILE = "opspilot"
 terraform -chdir=infra/cluster apply                # create the server
 ```
+
+The apply ends with a bash script that publishes the server's public keys ([a role per pod](#a-role-per-pod)):
+on Windows, run it from Git Bash, or press **Actions, terraform, Run workflow** (`cluster`, `apply`) instead.
 
 Wait about 5 minutes, then on GitHub: **Actions, deploy, Run workflow**. Leave `version` empty for the
 newest commit, or give an older one such as `g1a2b3c4` to go back. When it is green:
@@ -1815,6 +1864,7 @@ to it, so the history of the reasoning stays readable.
 | [0016](docs/adr/0016-bedrock-as-the-second-provider.md) | Claude on Amazon Bedrock as the second provider, behind the same gateway |
 | [0017](docs/adr/0017-vllm-on-runpod-serverless.md) | vLLM on a RunPod Serverless GPU while AWS gives no GPU quota |
 | [0018](docs/adr/0018-durable-state-in-postgres-coordination-in-redis.md) | A wait for a person is a database row; Redis only coordinates |
+| [0019](docs/adr/0019-a-role-per-pod-through-the-clusters-own-oidc-issuer.md) | A role per pod, through the cluster's own OIDC issuer |
 
 ## Repository map
 
@@ -1878,10 +1928,12 @@ deliberate trade-off.
 - **Bedrock has never answered a real call.** The fallback order and the endpoint are checked
   offline, and the IAM policy passes `validate`; the first Bedrock answer, its quotas on a new
   account, and the cooldown during a real outage are still ahead ([rehearsal](docs/rehearsals/provider-outage.md)).
-- **The api and LiteLLM share the server's AWS role.** They may reach the metadata address. That
-  role can read and write the incident archive and, when Bedrock is on, call one model. It cannot
-  read the application secret: External Secrets assumes a separate role for that. On EKS each pod
-  would get its own role.
+- **The roles per pod have not run on AWS yet.** The chart side is checked on kind (the token's
+  audience and subject, and that boto3 picks it). The k3s issuer override, AWS STS accepting the
+  bucket as issuer, and the three roles answering are still ahead. The bucket needs the account's
+  S3 Block Public Access to allow public bucket policies ([setup](docs/aws-setup.md)). Pods outside
+  the `opspilot` namespace (the operators, Argo CD) can still reach the metadata address and the
+  node's role, which may only pull our images and talk to SSM.
 - **The cluster is a demo.** On the server the tools read real pods, but only the four demo services.
   The eval gate still uses the made-up cluster, so it does not test reading a real one.
 - **One server, one copy of everything.** If it dies, OpsPilot is down until a new one is created.
