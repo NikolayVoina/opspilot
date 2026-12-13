@@ -707,6 +707,14 @@ flowchart LR
 terminal on the laptop, in `RUNPOD_API_KEY`. LiteLLM gets a second key, *Restricted* to read/write
 on this one endpoint, so a leaked gateway key cannot start GPUs elsewhere on the account.
 
+**Nothing may wake it for nothing.** LiteLLM asks every OpenAI-compatible model for its
+`/v1/models` list every 5 minutes, to learn its token limits. On RunPod that call is a job like any
+other: it starts a worker, and with a 5-minute idle timeout the worker never stopped. On 2026-12-13
+that was a request every 8 to 10 minutes and about 0.50 USD an hour, with nobody using the model.
+So `disable_model_info_refresh` is on in [`litellm/config.yaml`](litellm/config.yaml), and a test
+keeps it on. To see what calls the endpoint: `GET https://api.runpod.ai/v2/<endpoint id>/requests`
+lists the latest request, and `/status/<request id>` shows what it returned.
+
 Set up once (the account, the payment and the keys are made by a person in RunPod's console):
 
 | # | What | Why |

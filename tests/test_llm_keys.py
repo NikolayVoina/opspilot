@@ -98,3 +98,12 @@ def test_bedrock_model_is_the_one_the_server_role_may_call():
     assert allowed and bedrock == [f"bedrock/converse/{allowed.group(1)}"]
     # EU profile: requests stay in EU Regions.
     assert allowed.group(1).startswith("eu.")
+
+
+def test_the_gateway_does_not_wake_the_gpu_by_itself():
+    """LiteLLM's model-info refresh calls /v1/models on the RunPod endpoint every 5 minutes, and each
+    call starts a GPU worker. With it on, the worker never went idle and billed all day."""
+    import yaml
+
+    config = yaml.safe_load(Path("litellm/config.yaml").read_text(encoding="utf-8"))
+    assert config["general_settings"]["disable_model_info_refresh"] is True
